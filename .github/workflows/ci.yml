@@ -6,35 +6,37 @@ on:
   pull_request:
     branches: [ main, develop ]
 
+env:
+  # CI uses bundled CPU binaries and WebGPU, not CUDA. Both flags are needed
+  # because dependencies include older and newer onnxruntime-node installers.
+  ONNXRUNTIME_NODE_INSTALL: skip
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+  # Pinned revision of Xenova/all-MiniLM-L6-v2. Bump together with any model
+  # change; the model cache key includes it, so bumping invalidates the cache.
+  HF_MODEL_REVISION: 751bff37182d3f1213fa05d7196b954e230abad9
+
 jobs:
-  ci:
-    runs-on: ubuntu-latest
-
+  static-checks:
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [20.x]
-
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Set timezone
-      run: |
-        sudo timedatectl set-timezone Asia/Tokyo
-        echo "TZ=Asia/Tokyo" >> $GITHUB_ENV
-
-    - name: Setup Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v4
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
-        node-version: ${{ matrix.node-version }}
+        node-version-file: '.nvmrc'
 
     - name: Install pnpm
-      uses: pnpm/action-setup@v4
-      with:
-        version: 10
+      # Version is taken from the `packageManager` field in package.json.
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
 
     - name: Install dependencies
-      run: pnpm install
+      run: pnpm install --frozen-lockfile
 
     - name: Lint check
       run: pnpm run lint
@@ -45,8 +47,202 @@ jobs:
     - name: Type check
       run: pnpm run build
 
+    - name: Test type check
+      run: pnpm run type-check:test
+
+    - name: Unused exports
+      if: runner.os == 'Linux'
+      run: pnpm run check:unused
+
+  # Single owner of the external (HuggingFace) dependency. Downloads the model
+  # files once and publishes them via the GitHub Actions cache, so the test
+  # jobs below never touch the network — keeping flakiness to this one job.
+  # The model files are OS-independent, so one cross-OS cache serves all runners.
+  prepare-models:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: '.nvmrc'
+
+    - name: Restore model cache
+      id: cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: tmp/models
+        key: hf-model-allMiniLM-${{ env.HF_MODEL_REVISION }}
+        enableCrossOsArchive: true
+
+    # Pure file download (node: builtins + global fetch), so no pnpm install is
+    # needed. fp32 (model.onnx) serves the CPU tests; fp16 (model_fp16.onnx)
+    # serves the WebGPU tests. We never create an inference session here.
+    - name: Download model files (fp32 + fp16)
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        node scripts/prewarm-embedder-cache.mjs fp32
+        node scripts/prewarm-embedder-cache.mjs fp16
+
+    - name: Save model cache
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: tmp/models
+        key: hf-model-allMiniLM-${{ env.HF_MODEL_REVISION }}
+        enableCrossOsArchive: true
+
+  test:
+    needs: prepare-models
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    env:
+      # Node honours TZ on every platform, so this replaces the Linux-only
+      # `timedatectl` step and keeps test behaviour consistent across runners.
+      TZ: Asia/Tokyo
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: '.nvmrc'
+
+    - name: Install pnpm
+      # Version is taken from the `packageManager` field in package.json.
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    # Populated by prepare-models; restore-only, so tests never hit the network.
+    - name: Restore model cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: tmp/models
+        key: hf-model-allMiniLM-${{ env.HF_MODEL_REVISION }}
+        enableCrossOsArchive: true
+
+    # `pnpm test` excludes two suites and CI registers no job for either, on
+    # purpose: `test:e2e` needs a pre-cached VLM (prepare-models pins the
+    # embedding model only, so it would fetch from HuggingFace mid-test), and
+    # `test:perf` asserts wall-clock budgets, including a P95 that shared
+    # runners cannot hold.
     - name: Run tests
       run: pnpm test
 
-    - name: Check production dependencies
-      run: npx report-missing-dependencies
+  webgpu-main-path:
+    needs: prepare-models
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    env:
+      TZ: Asia/Tokyo
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: '.nvmrc'
+
+    - name: Install pnpm
+      # Version is taken from the `packageManager` field in package.json.
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Install Vulkan SDK and Software Rasterizer
+      uses: jakoch/install-vulkan-sdk-action@d17de7e2f5e50efb5d2123efed18497d3c58c533 # v1.7.0
+      with:
+        install_runtime: true
+        install_swiftshader: ${{ runner.os == 'Windows' }}
+        install_lavapipe: ${{ runner.os == 'Linux' }}
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Install Vulkan Dependencies (Ubuntu)
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libvulkan1 vulkan-tools libwayland-client0 mesa-vulkan-drivers
+
+    - name: Verify Vulkan
+      run: vulkaninfo --summary
+
+    # Populated by prepare-models; restore-only, so tests never hit the network.
+    - name: Restore model cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: tmp/models
+        key: hf-model-allMiniLM-${{ env.HF_MODEL_REVISION }}
+        enableCrossOsArchive: true
+
+    - name: Run WebGPU main path tests
+      env:
+        # WebGPU benefits from lower-precision model weights; fp32 is kept as
+        # the default for normal CPU tests.
+        RAG_DTYPE: fp16
+        # Direct Dawn to use Vulkan (rather than D3D12) on Windows, so
+        # SwiftShader/Lavapipe can serve as the adapter.
+        WGPU_BACKEND: vulkan
+        VK_ICD_FILENAMES: ${{ runner.os == 'Windows' && 'C:\SwiftShader\vk_swiftshader_icd.json' || '/usr/share/vulkan/icd.d/lvp_icd.json' }}
+      run: pnpm run test:webgpu:main-path
+
+  # Install the packed tarball in isolation and load its full production import
+  # graph using only declared `dependencies`. Guards against a production module
+  # importing an undeclared/dev-only dependency (which would crash a consumer's
+  # `npx` install) and against packaging changes that break module resolution.
+  package-smoke:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: '.nvmrc'
+
+    - name: Install pnpm
+      # Version is taken from the `packageManager` field in package.json.
+      uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Build
+      run: pnpm run build
+
+    - name: Smoke-test the published package in isolation
+      run: |
+        pnpm pack --pack-destination "${RUNNER_TEMP}"
+        SMOKE_DIR="$(mktemp -d)"
+        cd "$SMOKE_DIR"
+        npm init -y >/dev/null
+        npm install "${RUNNER_TEMP}"/mcp-local-rag-*.tgz
+        node "${GITHUB_WORKSPACE}/scripts/smoke-published-package.mjs" "$SMOKE_DIR"
+
+  # Stable aggregate check. The `main` ruleset requires a status named `ci`,
+  # so this job keeps that name regardless of the test matrix dimensions.
+  ci:
+    needs: [static-checks, prepare-models, test, webgpu-main-path, package-smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+    - name: Verify the test matrix succeeded
+      if: needs.static-checks.result != 'success' || needs.prepare-models.result != 'success' || needs.test.result != 'success' || needs.webgpu-main-path.result != 'success' || needs.package-smoke.result != 'success'
+      run: exit 1

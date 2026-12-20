@@ -21,6 +21,8 @@ dist/
 # Runtime data
 coverage
 test-output.json
+lancedb/
+models/
 
 # IDE and editor specific files
 .vscode/
@@ -44,4 +46,7 @@ tmp/
 # Claude Code related (development guidelines and configurations)
 CLAUDE.md
 .claude/
-docs/
+.agents/
+AGENTS.md
+docs/*
+!docs/schema/

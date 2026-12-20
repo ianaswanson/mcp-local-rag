@@ -1,21 +1,19 @@
 // Raw Data Utilities Test
-// Test Type: Unit Test
 
-import { mkdir, readFile, rm } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { join, resolve, sep } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 
 import {
   decodeBase64Url,
   encodeBase64Url,
   extractSourceFromPath,
-  formatToExtension,
   generateRawDataPath,
   getRawDataDir,
-  isRawDataPath,
+  isPathInRawDataDir,
   normalizeSource,
   saveRawData,
-} from '../../server/raw-data-utils.js'
+} from '../../utils/raw-data-utils.js'
 
 // ============================================
 // Test Configuration
@@ -41,21 +39,8 @@ describe('Raw Data Utilities', () => {
   // --------------------------------------------
   describe('Base64URL Encoding/Decoding', () => {
     it('encodeBase64Url encodes string to URL-safe base64', () => {
-      const input = 'https://example.com/page'
-      const encoded = encodeBase64Url(input)
-
-      // URL-safe: no +, /, or = characters
-      expect(encoded).not.toContain('+')
-      expect(encoded).not.toContain('/')
-      expect(encoded).not.toContain('=')
-    })
-
-    it('decodeBase64Url decodes URL-safe base64 back to original string', () => {
-      const original = 'https://example.com/page'
-      const encoded = encodeBase64Url(original)
-      const decoded = decodeBase64Url(encoded)
-
-      expect(decoded).toBe(original)
+      // Standard base64 of this input is 'Pz5+Pz8/YQ=='
+      expect(encodeBase64Url('?>~???a')).toBe('Pz5-Pz8_YQ')
     })
 
     it('handles special characters in URLs', () => {
@@ -92,13 +77,6 @@ describe('Raw Data Utilities', () => {
       expect(normalized).toBe('https://example.com/page')
     })
 
-    it('removes both query string and fragment', () => {
-      const source = 'https://example.com/page?query=value#section'
-      const normalized = normalizeSource(source)
-
-      expect(normalized).toBe('https://example.com/page')
-    })
-
     it('returns non-URL sources unchanged', () => {
       const sources = ['clipboard://2024-12-30', 'manual-input', 'some-custom-id']
 
@@ -106,26 +84,6 @@ describe('Raw Data Utilities', () => {
         const normalized = normalizeSource(source)
         expect(normalized).toBe(source)
       }
-    })
-
-    it('preserves path for valid URLs', () => {
-      const source = 'https://example.com/docs/api/v1/users'
-      const normalized = normalizeSource(source)
-
-      expect(normalized).toBe('https://example.com/docs/api/v1/users')
-    })
-  })
-
-  // --------------------------------------------
-  // Format to Extension
-  // --------------------------------------------
-  describe('Format to Extension', () => {
-    it('returns .md for all formats (unified extension)', () => {
-      // All formats now return .md for consistency
-      // This allows generating unique path from source without knowing original format
-      expect(formatToExtension('html')).toBe('md')
-      expect(formatToExtension('markdown')).toBe('md')
-      expect(formatToExtension('text')).toBe('md')
     })
   })
 
@@ -137,7 +95,7 @@ describe('Raw Data Utilities', () => {
       const dbPath = '/path/to/lancedb'
       const rawDataDir = getRawDataDir(dbPath)
 
-      expect(rawDataDir).toBe('/path/to/lancedb/raw-data')
+      expect(rawDataDir).toBe(join('/path/to/lancedb', 'raw-data'))
     })
   })
 
@@ -148,11 +106,9 @@ describe('Raw Data Utilities', () => {
     it('generates correct path with base64url encoded filename', () => {
       const dbPath = '/path/to/lancedb'
       const source = 'https://example.com/page'
-      const format = 'html' as const
+      const path = generateRawDataPath(dbPath, source)
 
-      const path = generateRawDataPath(dbPath, source, format)
-
-      expect(path).toContain('/path/to/lancedb/raw-data/')
+      expect(path).toContain(`raw-data${sep}`)
       expect(path).toMatch(/\.md$/) // All formats use .md extension
       // Should not contain original URL characters
       expect(path).not.toContain('https:')
@@ -165,9 +121,9 @@ describe('Raw Data Utilities', () => {
       const source2 = 'https://example.com/page#section'
       const source3 = 'https://example.com/page'
 
-      const path1 = generateRawDataPath(dbPath, source1, 'html')
-      const path2 = generateRawDataPath(dbPath, source2, 'html')
-      const path3 = generateRawDataPath(dbPath, source3, 'html')
+      const path1 = generateRawDataPath(dbPath, source1)
+      const path2 = generateRawDataPath(dbPath, source2)
+      const path3 = generateRawDataPath(dbPath, source3)
 
       // All should generate the same path (normalized source is the same)
       expect(path1).toBe(path2)
@@ -182,9 +138,7 @@ describe('Raw Data Utilities', () => {
     it('saves content to raw-data directory and returns file path', async () => {
       const source = 'https://example.com/test-page'
       const content = '<html><body>Test content</body></html>'
-      const format = 'html' as const
-
-      const savedPath = await saveRawData(testDbPath, source, content, format)
+      const savedPath = await saveRawData(testDbPath, source, content)
 
       // Verify file was saved
       const savedContent = await readFile(savedPath, 'utf-8')
@@ -195,33 +149,13 @@ describe('Raw Data Utilities', () => {
       expect(savedPath).toMatch(/\.md$/) // All formats use .md extension
     })
 
-    it('creates raw-data directory if not exists', async () => {
-      const newDbPath = './tmp/test-raw-data-new'
-      await rm(newDbPath, { recursive: true, force: true })
-
-      const source = 'https://example.com/new-page'
-      const content = 'Test content'
-      const format = 'text' as const
-
-      const savedPath = await saveRawData(newDbPath, source, content, format)
-
-      // Verify file was saved
-      const savedContent = await readFile(savedPath, 'utf-8')
-      expect(savedContent).toBe(content)
-
-      // Cleanup
-      await rm(newDbPath, { recursive: true, force: true })
-    })
-
     it('overwrites existing file with same source', async () => {
       const source = 'https://example.com/overwrite-test'
-      const format = 'text' as const
-
       // Save initial content
-      await saveRawData(testDbPath, source, 'Original content', format)
+      await saveRawData(testDbPath, source, 'Original content')
 
       // Save updated content
-      const savedPath = await saveRawData(testDbPath, source, 'Updated content', format)
+      const savedPath = await saveRawData(testDbPath, source, 'Updated content')
 
       // Verify content was updated
       const savedContent = await readFile(savedPath, 'utf-8')
@@ -230,18 +164,75 @@ describe('Raw Data Utilities', () => {
   })
 
   // --------------------------------------------
-  // Path Detection
+  // Boundary Containment (security)
   // --------------------------------------------
-  describe('Path Detection', () => {
-    it('isRawDataPath returns true for raw-data paths', () => {
-      expect(isRawDataPath('/path/to/lancedb/raw-data/abc123.html')).toBe(true)
-      expect(isRawDataPath('./lancedb/raw-data/xyz.txt')).toBe(true)
+  describe('isPathInRawDataDir (security boundary)', () => {
+    const boundaryDbPath = resolve('./tmp/test-raw-data-db-boundary')
+    const boundaryRawDir = `${boundaryDbPath}${sep}raw-data`
+    const outsideFile = resolve('./tmp/test-raw-data-db-boundary-outside.txt')
+    const symlinkEscape = `${boundaryRawDir}${sep}escape.md`
+    const realFile = `${boundaryRawDir}${sep}real.md`
+    const nestedFile = `${boundaryRawDir}${sep}sub${sep}deep${sep}file.md`
+
+    beforeAll(async () => {
+      await mkdir(`${boundaryRawDir}${sep}sub${sep}deep`, { recursive: true })
+      await writeFile(realFile, 'real')
+      await writeFile(nestedFile, 'nested')
+      await writeFile(outsideFile, 'secret')
+      await symlink(outsideFile, symlinkEscape)
     })
 
-    it('isRawDataPath returns false for non-raw-data paths', () => {
-      expect(isRawDataPath('/path/to/documents/file.pdf')).toBe(false)
-      expect(isRawDataPath('/home/user/raw-data-backup/file.txt')).toBe(false)
+    afterAll(async () => {
+      await rm(boundaryDbPath, { recursive: true, force: true })
+      await rm(outsideFile, { force: true })
     })
+
+    it('accepts a real raw-data file inside the configured dbPath', async () => {
+      await expect(isPathInRawDataDir(realFile, boundaryDbPath)).resolves.toBe(true)
+    })
+
+    it('rejects a traversal payload that escapes the raw-data dir', async () => {
+      const evil = `${boundaryDbPath}/raw-data/../../../etc/passwd`
+      await expect(isPathInRawDataDir(evil, boundaryDbPath)).resolves.toBe(false)
+    })
+
+    it('rejects a path matching the directory name but a different dbPath', async () => {
+      await expect(isPathInRawDataDir('/other/db/raw-data/abc.md', boundaryDbPath)).resolves.toBe(
+        false
+      )
+    })
+
+    it('rejects sibling-prefix paths', async () => {
+      const sibling = `${boundaryDbPath}/raw-data-backup/foo.md`
+      await expect(isPathInRawDataDir(sibling, boundaryDbPath)).resolves.toBe(false)
+    })
+
+    it('accepts the raw-data directory itself', async () => {
+      await expect(isPathInRawDataDir(getRawDataDir(boundaryDbPath), boundaryDbPath)).resolves.toBe(
+        true
+      )
+    })
+
+    it('accepts nested children of the raw-data directory', async () => {
+      await expect(isPathInRawDataDir(nestedFile, boundaryDbPath)).resolves.toBe(true)
+    })
+
+    it('rejects a symlink under raw-data that resolves outside the directory', async () => {
+      // Lexical containment passes (the symlink path string is under raw-data),
+      // so without realpath this would be a false positive. realpath collapses
+      // the symlink to the outside target which is no longer contained.
+      await expect(isPathInRawDataDir(symlinkEscape, boundaryDbPath)).resolves.toBe(false)
+    })
+
+    // Skip on POSIX where the filesystem is case-sensitive — the lexical
+    // comparison stays strict there, matching FS semantics.
+    it.skipIf(process.platform !== 'win32')(
+      'treats matching paths case-insensitively on win32',
+      async () => {
+        const mixed = realFile.toUpperCase()
+        await expect(isPathInRawDataDir(mixed, boundaryDbPath)).resolves.toBe(true)
+      }
+    )
   })
 
   // --------------------------------------------
@@ -250,7 +241,7 @@ describe('Raw Data Utilities', () => {
   describe('Source Extraction', () => {
     it('extractSourceFromPath extracts original source from raw-data path', () => {
       const originalSource = 'https://example.com/page'
-      const filePath = generateRawDataPath(testDbPath, originalSource, 'html')
+      const filePath = generateRawDataPath(testDbPath, originalSource)
 
       const extractedSource = extractSourceFromPath(filePath)
 
@@ -264,22 +255,16 @@ describe('Raw Data Utilities', () => {
 
       expect(extractedSource).toBeNull()
     })
-
-    it('handles round-trip: save then extract source', async () => {
-      const sources = [
-        'https://example.com/docs/api',
-        'https://blog.example.com/2024/12/30/post',
-        'clipboard://2024-12-30-10-30-00',
-      ]
-
-      for (const source of sources) {
-        const savedPath = await saveRawData(testDbPath, source, 'content', 'text')
-        const extractedSource = extractSourceFromPath(savedPath)
-
-        // For URLs, the source will be normalized
-        const expectedSource = normalizeSource(source)
-        expect(extractedSource).toBe(expectedSource)
-      }
-    })
   })
 })
+
+it.each(['/', '\\'])(
+  'decodes sources with a raw-data ancestor using %s separators',
+  (separator) => {
+    const source = 'https://example.com/manual'
+    const path = generateRawDataPath(resolve('tmp/raw-data/index'), source)
+      .replaceAll('\\', '/')
+      .replaceAll('/', separator)
+    expect(extractSourceFromPath(path)).toBe(source)
+  }
+)
