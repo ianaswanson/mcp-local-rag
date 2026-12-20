@@ -2,6 +2,8 @@
 // Created: 2025-12-27
 // Purpose: Split text into sentences using Intl.Segmenter (Unicode standard)
 
+import type { AtomicTextRange } from './index.js'
+
 // ============================================
 // Constants
 // ============================================
@@ -25,53 +27,192 @@ interface CodeBlockInfo {
   content: string
 }
 
+export interface SentenceUnit {
+  text: string
+  atomic: boolean
+  sourceStart: number
+  sourceEnd: number
+  /**
+   * Set by token containment on pieces of a unit it admitted before splitting,
+   * so the group holding a piece is stored without the filters re-running on a
+   * fragment. Distinct from `atomic`, which means a range must stay whole; the
+   * splitter never sets this flag.
+   */
+  containmentSplit?: boolean
+}
+
+interface MappedText {
+  text: string
+  segments: MappingSegment[]
+}
+
+interface MappingSegment {
+  mappedStart: number
+  mappedEnd: number
+  sourceStart: number
+  sourceEnd: number
+  linear: boolean
+}
+
 // ============================================
 // Helper Functions
 // ============================================
 
-/**
- * Extract and replace code blocks with placeholders
- */
-function extractCodeBlocks(text: string): { text: string; blocks: CodeBlockInfo[] } {
+function maskCode(
+  text: string,
+  sourceStart: number
+): { mapped: MappedText; blocks: CodeBlockInfo[] } {
   const blocks: CodeBlockInfo[] = []
-  let processedText = text
-
-  // Extract fenced code blocks (```...```)
-  const codeBlockRegex = /```[\s\S]*?```/g
-  let index = 0
-
-  const codeBlockMatches = text.matchAll(codeBlockRegex)
-  for (const match of codeBlockMatches) {
-    const placeholder = `${CODE_BLOCK_PLACEHOLDER}${index}${CODE_BLOCK_PLACEHOLDER}`
-    blocks.push({ placeholder, content: match[0] })
-    processedText = processedText.replace(match[0], placeholder)
-    index++
+  const fenced = [...text.matchAll(/```[\s\S]*?```/g)].flatMap((match) =>
+    match.index === undefined ? [] : [{ start: match.index, end: match.index + match[0].length }]
+  )
+  const matchedRanges = [...fenced]
+  let gapStart = 0
+  for (const fencedRange of [...fenced, { start: text.length, end: text.length }]) {
+    const gap = text.slice(gapStart, fencedRange.start)
+    for (const match of gap.matchAll(/`[^`]+`/g)) {
+      if (match.index === undefined) {
+        continue
+      }
+      matchedRanges.push({
+        start: gapStart + match.index,
+        end: gapStart + match.index + match[0].length,
+      })
+    }
+    gapStart = fencedRange.end
   }
+  matchedRanges.sort((left, right) => left.start - right.start)
 
-  // Extract inline code (`...`)
-  const inlineCodeRegex = /`[^`]+`/g
-  const inlineMatches = processedText.matchAll(inlineCodeRegex)
-  for (const match of inlineMatches) {
-    const placeholder = `${INLINE_CODE_PLACEHOLDER}${index}${INLINE_CODE_PLACEHOLDER}`
-    blocks.push({ placeholder, content: match[0] })
-    processedText = processedText.replace(match[0], placeholder)
-    index++
+  let mappedText = ''
+  let cursor = 0
+  const segments: MappingSegment[] = []
+  const append = (value: string, start: number, end: number, linear: boolean): void => {
+    const mappedStart = mappedText.length
+    mappedText += value
+    segments.push({
+      mappedStart,
+      mappedEnd: mappedText.length,
+      sourceStart: sourceStart + start,
+      sourceEnd: sourceStart + end,
+      linear,
+    })
   }
-
-  return { text: processedText, blocks }
+  for (const [index, range] of matchedRanges.entries()) {
+    if (range.start > cursor) {
+      append(text.slice(cursor, range.start), cursor, range.start, true)
+    }
+    const content = text.slice(range.start, range.end)
+    const placeholderPrefix = content.startsWith('```')
+      ? CODE_BLOCK_PLACEHOLDER
+      : INLINE_CODE_PLACEHOLDER
+    const placeholder = `${placeholderPrefix}${index}${placeholderPrefix}`
+    blocks.push({ placeholder, content })
+    append(placeholder, range.start, range.end, false)
+    cursor = range.end
+  }
+  if (cursor < text.length) {
+    append(text.slice(cursor), cursor, text.length, true)
+  }
+  return { mapped: { text: mappedText, segments }, blocks }
 }
 
-/**
- * Restore code blocks from placeholders
- */
-function restoreCodeBlocks(sentences: string[], blocks: CodeBlockInfo[]): string[] {
-  return sentences.map((sentence) => {
-    let restored = sentence
-    for (const block of blocks) {
-      restored = restored.replace(block.placeholder, block.content)
+function sourceOffsetAt(mapped: MappedText, offset: number, fallback: number): number {
+  let low = 0
+  let high = mapped.segments.length - 1
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2)
+    const segment = mapped.segments[middle]
+    if (segment === undefined) {
+      break
     }
-    return restored
+    if (offset < segment.mappedStart) {
+      high = middle - 1
+    } else if (offset > segment.mappedEnd) {
+      low = middle + 1
+    } else if (offset === segment.mappedEnd) {
+      return segment.sourceEnd
+    } else {
+      return segment.linear
+        ? segment.sourceStart + (offset - segment.mappedStart)
+        : segment.sourceStart
+    }
+  }
+  return fallback
+}
+
+function restoreCode(text: string, blocks: CodeBlockInfo[]): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL delimiters identify masked code placeholders.
+  const placeholderPattern = /(\u0000(?:CODE_BLOCK|INLINE_CODE)\u0000)(\d+)\1/g
+  return text.replace(placeholderPattern, (placeholder, _prefix, index: string) => {
+    const block = blocks[Number(index)]
+    return block?.placeholder === placeholder ? block.content : placeholder
   })
+}
+
+function trimmedRange(text: string, start: number, end: number): [number, number] | null {
+  const value = text.slice(start, end)
+  const trimmedStart = start + (value.length - value.trimStart().length)
+  const trimmedEnd = start + value.trimEnd().length
+  return trimmedStart < trimmedEnd ? [trimmedStart, trimmedEnd] : null
+}
+
+function splitOrdinaryRange(text: string, sourceStart: number, sourceEnd: number): SentenceUnit[] {
+  if (sourceStart >= sourceEnd) {
+    return []
+  }
+  const { mapped, blocks } = maskCode(text.slice(sourceStart, sourceEnd), sourceStart)
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: NUL delimiters identify masked code placeholders.
+  const paragraphSeparator = /\n{2,}|\n(?=\S)|(?<=\u0000)\n/g
+  const paragraphRanges: Array<[number, number]> = []
+  let cursor = 0
+  for (const match of mapped.text.matchAll(paragraphSeparator)) {
+    const separatorStart = match.index
+    if (separatorStart === undefined) {
+      continue
+    }
+    paragraphRanges.push([cursor, separatorStart])
+    cursor = separatorStart + match[0].length
+  }
+  paragraphRanges.push([cursor, mapped.text.length])
+
+  const units: SentenceUnit[] = []
+  const appendUnit = (start: number, end: number): void => {
+    const range = trimmedRange(mapped.text, start, end)
+    if (!range) {
+      return
+    }
+    const [trimmedStart, trimmedEnd] = range
+    const restored = restoreCode(mapped.text.slice(trimmedStart, trimmedEnd), blocks).trim()
+    if (!restored) {
+      return
+    }
+    units.push({
+      text: restored,
+      atomic: false,
+      sourceStart: sourceOffsetAt(mapped, trimmedStart, sourceStart),
+      sourceEnd: sourceOffsetAt(mapped, trimmedEnd, sourceEnd),
+    })
+  }
+
+  for (const [paragraphStart, paragraphEnd] of paragraphRanges) {
+    const range = trimmedRange(mapped.text, paragraphStart, paragraphEnd)
+    if (!range) {
+      continue
+    }
+    const [trimmedStart, trimmedEnd] = range
+    const paragraph = mapped.text.slice(trimmedStart, trimmedEnd)
+    if (/^#{1,6}\s/.test(paragraph)) {
+      appendUnit(trimmedStart, trimmedEnd)
+      continue
+    }
+    for (const segment of segmenter.segment(paragraph)) {
+      appendUnit(
+        trimmedStart + segment.index,
+        trimmedStart + segment.index + segment.segment.length
+      )
+    }
+  }
+  return units
 }
 
 // ============================================
@@ -92,48 +233,69 @@ const segmenter = new Intl.Segmenter('und', { granularity: 'sentence' })
  * These edge cases are acceptable for semantic chunking as:
  * 1. Short fragments will be grouped with adjacent sentences by similarity
  * 2. Fragments below minChunkLength are filtered out
- *
- * @param text - The text to split into sentences
- * @returns Array of sentences
  */
 export function splitIntoSentences(text: string): string[] {
-  // Handle empty input
   if (!text || text.trim().length === 0) {
     return []
   }
+  return splitOrdinaryRange(text, 0, text.length).map((unit) => unit.text)
+}
 
-  // Extract code blocks to protect them from splitting
-  const { text: processedText, blocks } = extractCodeBlocks(text)
+function validateAtomicRanges(text: string, atomicRanges: readonly AtomicTextRange[]): void {
+  let previousEnd = 0
 
-  // Split on paragraph boundaries first
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: Intentional use of NULL character as placeholder delimiter
-  const paragraphs = processedText.split(/\n{2,}|\n(?=\S)|(?<=\u0000)\n/)
+  for (const range of atomicRanges) {
+    const validOffsets =
+      Number.isInteger(range.start) &&
+      Number.isInteger(range.end) &&
+      range.start >= 0 &&
+      range.start < range.end &&
+      range.end <= text.length
+    const orderedAndNonOverlapping = range.start >= previousEnd
 
-  const sentences: string[] = []
-
-  for (const paragraph of paragraphs) {
-    const trimmedParagraph = paragraph.trim()
-    if (!trimmedParagraph) continue
-
-    // Check if it's a markdown heading (treat as single sentence)
-    if (/^#{1,6}\s/.test(trimmedParagraph)) {
-      sentences.push(trimmedParagraph)
-      continue
+    if (!validOffsets || !orderedAndNonOverlapping) {
+      throw new Error(
+        `Invalid atomic range [${range.start}, ${range.end}) for text length ${text.length}`
+      )
     }
+    previousEnd = range.end
+  }
+}
 
-    // Use Intl.Segmenter for sentence splitting
-    const segments = segmenter.segment(trimmedParagraph)
-    for (const segment of segments) {
-      const trimmed = segment.segment.trim()
-      if (trimmed) {
-        sentences.push(trimmed)
-      }
-    }
+/**
+ * Split ordinary text while preserving the supplied positional ranges as
+ * indivisible sentence units.
+ */
+export function splitIntoSentenceUnits(
+  text: string,
+  atomicRanges: readonly AtomicTextRange[] = []
+): SentenceUnit[] {
+  validateAtomicRanges(text, atomicRanges)
+  if (atomicRanges.length === 0) {
+    return splitOrdinaryRange(text, 0, text.length)
   }
 
-  // Restore code blocks
-  const restoredSentences = restoreCodeBlocks(sentences, blocks)
+  const units: SentenceUnit[] = []
+  let cursor = 0
 
-  // Filter empty sentences and trim
-  return restoredSentences.map((s) => s.trim()).filter((s) => s.length > 0)
+  for (const range of atomicRanges) {
+    units.push(...splitOrdinaryRange(text, cursor, range.start))
+    // Offsets advance with the trim so the text stays the exact source slice
+    // that source-position arithmetic relies on.
+    const atomicRange = trimmedRange(text, range.start, range.end)
+    if (!atomicRange) {
+      throw new Error(`Invalid atomic range [${range.start}, ${range.end}): empty text`)
+    }
+    const [atomicStart, atomicEnd] = atomicRange
+    units.push({
+      text: text.slice(atomicStart, atomicEnd),
+      atomic: true,
+      sourceStart: atomicStart,
+      sourceEnd: atomicEnd,
+    })
+    cursor = range.end
+  }
+  units.push(...splitOrdinaryRange(text, cursor, text.length))
+
+  return units
 }

@@ -1,0 +1,209 @@
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { FileOperationError, ValidationError } from '../../parser/index.js'
+import { BaseDirsConfigError } from '../../utils/base-dirs.js'
+import { DatabaseError } from '../../vectordb/types.js'
+import {
+  appendConfigWarnings,
+  formatErrorForClient,
+  formatErrorForLog,
+  logError,
+  toMcpError,
+} from '../error-utils.js'
+
+describe('appendConfigWarnings', () => {
+  it('renders multiple warnings in one annotated content block', () => {
+    const content = [{ type: 'text' as const, text: 'result' }]
+
+    expect(appendConfigWarnings(content, ['first issue', 'second issue'])).toEqual([
+      { type: 'text', text: 'result' },
+      {
+        type: 'text',
+        text: 'Warning: Tell the user about this configuration issue. first issue | second issue',
+        annotations: { audience: ['user', 'assistant'], priority: 0.3 },
+      },
+    ])
+  })
+})
+
+describe('formatErrorForClient', () => {
+  let originalNodeEnv: string | undefined
+
+  beforeEach(() => {
+    originalNodeEnv = process.env['NODE_ENV']
+  })
+
+  afterEach(() => {
+    if (originalNodeEnv === undefined) {
+      process.env['NODE_ENV'] = undefined
+    } else {
+      process.env['NODE_ENV'] = originalNodeEnv
+    }
+  })
+
+  it.each(['production', 'development', undefined])(
+    'returns only the message, never a stack trace, when NODE_ENV=%s',
+    (nodeEnv) => {
+      if (nodeEnv === undefined) {
+        Reflect.deleteProperty(process.env, 'NODE_ENV')
+      } else {
+        process.env['NODE_ENV'] = nodeEnv
+      }
+      const error = new Error('client-facing failure')
+      // The real Error carries a stack with frame markers; none of it may reach
+      // the client. The full stack stays available on the LOG side (asserted in
+      // the formatErrorForLog suite below).
+      expect(error.stack).toContain(' at ')
+      const result = formatErrorForClient(error)
+      expect(result).toBe('client-facing failure')
+      expect(result).not.toContain(' at ')
+      expect(result).not.toContain('.ts:')
+      expect(result).not.toContain('.js:')
+    }
+  )
+
+  it('does NOT include the raw cause chain text', () => {
+    process.env['NODE_ENV'] = 'production'
+    const root = new Error('SECRET_ROOT_CAUSE')
+    const mid = new Error('mid layer failed', { cause: root })
+    const outer = new Error('outer message', { cause: mid })
+    const result = formatErrorForClient(outer)
+    expect(result).toBe('outer message')
+    expect(result).not.toContain('SECRET_ROOT_CAUSE')
+    expect(result).not.toContain('mid layer failed')
+  })
+
+  it('coerces non-Error values to a string message', () => {
+    process.env['NODE_ENV'] = 'production'
+    expect(formatErrorForClient('string error')).toBe('string error')
+    expect(formatErrorForClient('')).toBe('')
+    expect(formatErrorForClient(null)).toBe('null')
+    expect(formatErrorForClient(undefined)).toBe('undefined')
+    expect(formatErrorForClient(42)).toBe('42')
+    expect(formatErrorForClient({ message: 'obj error' })).toBe('obj error')
+    expect(formatErrorForClient({ message: 123 })).toBe('[object Object]')
+    expect(formatErrorForClient({ custom: true })).toBe('[object Object]')
+  })
+})
+
+describe('formatErrorForLog', () => {
+  it('includes every link of a 3-deep cause chain', () => {
+    const root = new Error('root cause')
+    const mid = new Error('mid cause', { cause: root })
+    const outer = new Error('outer cause', { cause: mid })
+
+    const result = formatErrorForLog(outer)
+
+    expect(result).toContain('outer cause')
+    expect(result).toContain('mid cause')
+    expect(result).toContain('root cause')
+  })
+
+  it('includes stack information', () => {
+    const error = new Error('with stack')
+    const result = formatErrorForLog(error)
+    // The stack string for a real Error contains the "Error:" header.
+    expect(result).toContain('Error:')
+    expect(result).toContain('with stack')
+  })
+
+  it('handles non-Error values without throwing', () => {
+    expect(() => formatErrorForLog('plain string')).not.toThrow()
+    expect(formatErrorForLog('plain string')).toContain('plain string')
+  })
+})
+
+describe('logError', () => {
+  let errorSpy: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    errorSpy.mockRestore()
+  })
+
+  it('includes the context and the full cause chain in the logged output', () => {
+    const root = new Error('deep root')
+    const error = new Error('top', { cause: root })
+    logError('read_chunk_neighbors', error)
+    const logged = errorSpy.mock.calls.map((call: unknown[]) => call.join(' ')).join('\n')
+    expect(logged).toContain('read_chunk_neighbors')
+    expect(logged).toContain('top')
+    expect(logged).toContain('deep root')
+  })
+})
+
+describe('toMcpError type -> code mapping', () => {
+  it('maps ValidationError to InvalidParams', () => {
+    const result = toMcpError(new ValidationError('bad input'), {})
+    expect(result).toBeInstanceOf(McpError)
+    expect(result.code).toBe(ErrorCode.InvalidParams)
+  })
+
+  it('maps BaseDirsConfigError to InvalidParams', () => {
+    const result = toMcpError(new BaseDirsConfigError('bad config'), {})
+    expect(result.code).toBe(ErrorCode.InvalidParams)
+  })
+
+  it('maps DatabaseError to InternalError', () => {
+    const result = toMcpError(new DatabaseError('db broke'), {})
+    expect(result.code).toBe(ErrorCode.InternalError)
+  })
+
+  it('maps FileOperationError to InternalError', () => {
+    const result = toMcpError(new FileOperationError('io broke'), {})
+    expect(result.code).toBe(ErrorCode.InternalError)
+  })
+
+  it('maps a native Error to InternalError', () => {
+    const result = toMcpError(new Error('native'), {})
+    expect(result.code).toBe(ErrorCode.InternalError)
+  })
+
+  it('maps a non-Error thrown value to InternalError', () => {
+    const result = toMcpError('string thrown', {})
+    expect(result.code).toBe(ErrorCode.InternalError)
+  })
+
+  it('passes an existing McpError through unchanged', () => {
+    const original = new McpError(ErrorCode.InvalidParams, 'already mcp')
+    const result = toMcpError(original, { prefix: 'Failed to ingest file' })
+    expect(result).toBe(original)
+    expect(result.code).toBe(ErrorCode.InvalidParams)
+  })
+})
+
+describe('toMcpError type-conditional prefix', () => {
+  it('applies the prefix on the generic/native fallback', () => {
+    const result = toMcpError(new Error('disk full'), { prefix: 'Failed to ingest file' })
+    expect(result.code).toBe(ErrorCode.InternalError)
+    expect(result.message).toContain('Failed to ingest file: disk full')
+  })
+
+  it('does NOT apply the prefix to a recognized AppError (DatabaseError stays raw)', () => {
+    const result = toMcpError(new DatabaseError('db broke'), {
+      prefix: 'Failed to read chunk neighbors',
+    })
+    expect(result.code).toBe(ErrorCode.InternalError)
+    expect(result.message).not.toContain('Failed to read chunk neighbors')
+    expect(result.message).toContain('db broke')
+  })
+
+  it('adds no prefix when context has no prefix (prefix-less handler) on native error', () => {
+    // The SDK wraps `.message` as `MCP error <code>: <message>`; assert on the
+    // trailing client message content rather than the wrapped exact string.
+    const result = toMcpError(new Error('raw rethrow'), {})
+    expect(result.message.endsWith('raw rethrow')).toBe(true)
+    expect(result.message).not.toContain('Failed to')
+  })
+
+  it('never leaks the raw cause chain into the client message of the fallback path', () => {
+    const root = new Error('SECRET_ROOT')
+    const error = new Error('top failure', { cause: root })
+    const result = toMcpError(error, { prefix: 'Failed to ingest file' })
+    expect(result.message).not.toContain('SECRET_ROOT')
+    expect(result.message.endsWith('Failed to ingest file: top failure')).toBe(true)
+  })
+})

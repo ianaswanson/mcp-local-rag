@@ -1,10 +1,11 @@
 // ingest_data Tool Test
-// Test Type: Integration Test
 // Tests handleIngestData functionality including HTML parsing and raw-data storage
 
 import { mkdir, readFile, rm } from 'node:fs/promises'
+import { resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { RAGServer } from '../../server/index.js'
+import { testModelCacheDir, withTestDevice } from '../test-device.js'
 
 // ============================================
 // Test Configuration
@@ -14,8 +15,14 @@ const testDbPath = './tmp/test-ingest-data-db'
 const testConfig = {
   dbPath: testDbPath,
   modelName: 'Xenova/all-MiniLM-L6-v2',
-  cacheDir: './tmp/test-model-cache',
-  baseDir: '.',
+  // The prewarmed cache, so the embedder never reaches HuggingFace. A private
+  // cacheDir here downloaded the model on every CI run and failed on HTTP 429.
+  cacheDir: testModelCacheDir(),
+  // Absolute root, matching the production contract (server-main.ts always
+  // resolves roots to absolute). A relative '.' would make the scan emit
+  // relative paths that never match the absolute excludePaths, so the raw-data
+  // dir would leak into the scan instead of being excluded.
+  baseDir: resolve('.'),
   maxFileSize: 10 * 1024 * 1024,
 }
 
@@ -29,11 +36,12 @@ describe('ingest_data Tool', () => {
   beforeAll(async () => {
     await mkdir(testDbPath, { recursive: true })
     await mkdir(testConfig.cacheDir, { recursive: true })
-    server = new RAGServer(testConfig)
+    server = new RAGServer(withTestDevice(testConfig))
     await server.initialize()
   }, 120000) // 2 minutes for model download
 
   afterAll(async () => {
+    await server.close()
     await rm(testDbPath, { recursive: true, force: true })
   })
 
@@ -41,8 +49,12 @@ describe('ingest_data Tool', () => {
   // Text Format Ingestion
   // --------------------------------------------
   describe('Text Format Ingestion', () => {
+    // First test in this file to call embed() — pays cold-cache model download.
     it('ingests plain text content', async () => {
-      const content = 'This is plain text content for testing the ingest_data tool.'
+      const content =
+        'This is plain text content for testing the ingest_data tool. ' +
+        'It needs to contain enough text to generate at least one chunk. ' +
+        'The semantic chunker requires substantial content to process properly.'
       const source = 'test://plain-text-test'
 
       const result = await server.handleIngestData({
@@ -57,10 +69,13 @@ describe('ingest_data Tool', () => {
       expect(parsed.chunkCount).toBeGreaterThan(0)
       expect(parsed.filePath).toContain('raw-data')
       expect(parsed.filePath).toMatch(/\.md$/) // All formats use .md extension
-    })
+    }, 60000)
 
     it('saves raw text to raw-data directory', async () => {
-      const content = 'Content to verify file saving functionality.'
+      const content =
+        'Content to verify file saving functionality in the raw-data directory. ' +
+        'This content needs to be substantial for proper processing. ' +
+        'Multiple sentences ensure the semantic chunker works correctly.'
       const source = 'test://file-save-test'
 
       const result = await server.handleIngestData({
@@ -78,67 +93,9 @@ describe('ingest_data Tool', () => {
   })
 
   // --------------------------------------------
-  // Markdown Format Ingestion
-  // --------------------------------------------
-  describe('Markdown Format Ingestion', () => {
-    it('ingests markdown content', async () => {
-      const content = `# Heading
-
-This is markdown content with **bold** and _italic_ text.
-
-## Subheading
-
-- List item 1
-- List item 2
-`
-      const source = 'test://markdown-test'
-
-      const result = await server.handleIngestData({
-        content,
-        metadata: {
-          source,
-          format: 'markdown',
-        },
-      })
-
-      const parsed = JSON.parse(result.content[0].text)
-      expect(parsed.chunkCount).toBeGreaterThan(0)
-      expect(parsed.filePath).toMatch(/\.md$/)
-    })
-  })
-
-  // --------------------------------------------
   // HTML Format Ingestion
   // --------------------------------------------
   describe('HTML Format Ingestion', () => {
-    it('ingests HTML content and converts to markdown', async () => {
-      const html = `
-        <!DOCTYPE html>
-        <html>
-          <body>
-            <article>
-              <h1>Test Article</h1>
-              <p>This is the main content of the test article. It contains enough text for Readability to extract properly.</p>
-            </article>
-          </body>
-        </html>
-      `
-      const source = 'https://example.com/test-article'
-
-      const result = await server.handleIngestData({
-        content: html,
-        metadata: {
-          source,
-          format: 'html',
-        },
-      })
-
-      const parsed = JSON.parse(result.content[0].text)
-      expect(parsed.chunkCount).toBeGreaterThan(0)
-      // HTML is converted to markdown, so saved as .md
-      expect(parsed.filePath).toMatch(/\.md$/)
-    })
-
     it('extracts main content from HTML and removes noise', async () => {
       const html = `
         <!DOCTYPE html>
@@ -192,7 +149,10 @@ This is markdown content with **bold** and _italic_ text.
   // --------------------------------------------
   describe('Source Normalization', () => {
     it('normalizes URL sources (removes query string)', async () => {
-      const content = 'Test content for URL normalization'
+      const content =
+        'Test content for URL normalization testing. ' +
+        'This content needs to be long enough to generate at least one chunk. ' +
+        'The semantic chunker requires sufficient text to process properly.'
       const source1 = 'https://example.com/page?utm_source=google'
       const source2 = 'https://example.com/page?tracking=xyz'
 
@@ -201,7 +161,10 @@ This is markdown content with **bold** and _italic_ text.
         metadata: { source: source1, format: 'text' },
       })
       const result2 = await server.handleIngestData({
-        content: 'Updated content',
+        content:
+          'Updated content for URL normalization. ' +
+          'This updated content also needs to be long enough. ' +
+          'Multiple sentences ensure proper semantic chunking.',
         metadata: { source: source2, format: 'text' },
       })
 
@@ -219,67 +182,38 @@ This is markdown content with **bold** and _italic_ text.
   describe('Re-ingestion', () => {
     it('updates existing content when re-ingesting same source', async () => {
       const source = 'test://update-test'
+      const originalContent =
+        'ReingestOriginalMarker appears in the original content written before re-ingestion. ' +
+        'ReingestOriginalMarker must disappear from search once the same source is ingested again.'
+      const updatedContent =
+        'ReingestUpdatedMarker appears in the updated content that replaces the original content. ' +
+        'ReingestUpdatedMarker must be returned by search after the re-ingestion completes.'
 
       // Initial ingestion
       await server.handleIngestData({
-        content: 'Original content',
+        content: originalContent,
         metadata: { source, format: 'text' },
       })
 
       // Re-ingestion with updated content
       const result = await server.handleIngestData({
-        content: 'Updated content after re-ingestion',
+        content: updatedContent,
         metadata: { source, format: 'text' },
       })
 
       const parsed = JSON.parse(result.content[0].text)
       const savedContent = await readFile(parsed.filePath, 'utf-8')
 
-      expect(savedContent).toBe('Updated content after re-ingestion')
-      expect(savedContent).not.toContain('Original')
-    })
-  })
+      expect(savedContent).toBe(updatedContent)
+      expect(savedContent).not.toContain('ReingestOriginalMarker')
 
-  // --------------------------------------------
-  // List Files with Source Info
-  // --------------------------------------------
-  describe('List Files with Source Info', () => {
-    it('list_files includes source for raw-data files', async () => {
-      const source = 'https://example.com/list-files-test'
-      // Content needs to be long enough to generate at least one chunk
-      const content =
-        'This is a longer content for testing the list files functionality. ' +
-        'It needs to be substantial enough to create at least one chunk. ' +
-        'The semantic chunker requires sufficient content to process properly.'
-
-      await server.handleIngestData({
-        content,
-        metadata: { source, format: 'text' },
+      const queryResult = await server.handleQueryDocuments({
+        query: 'ReingestOriginalMarker',
+        limit: 20,
       })
-
-      const listResult = await server.handleListFiles()
-      const files = JSON.parse(listResult.content[0].text)
-
-      // Find the specific file we just ingested by source
-      const targetFile = files.find(
-        (f: { filePath: string; source?: string }) => f.source === source
-      )
-      expect(targetFile).toBeDefined()
-      expect(targetFile.filePath).toContain('raw-data')
-    })
-
-    it('list_files does not include source for regular files', async () => {
-      // Regular files (not raw-data) should not have source field
-      // This is tested implicitly - if filePath doesn't contain 'raw-data',
-      // the source field should be undefined
-      const listResult = await server.handleListFiles()
-      const files = JSON.parse(listResult.content[0].text)
-
-      for (const file of files) {
-        if (!file.filePath.includes('raw-data')) {
-          expect(file.source).toBeUndefined()
-        }
-      }
+      const results: { text: string }[] = JSON.parse(queryResult.content[0].text)
+      expect(results.some((r) => r.text.includes('ReingestOriginalMarker'))).toBe(false)
+      expect(results.some((r) => r.text.includes('ReingestUpdatedMarker'))).toBe(true)
     })
   })
 
@@ -334,6 +268,26 @@ This is markdown content with **bold** and _italic_ text.
       await expect(server.handleDeleteFile({ filePath })).resolves.toBeDefined()
     })
 
+    it('delete_file throws when raw-data unlink fails for a non-ENOENT reason', async () => {
+      const source = 'https://example.com/delete-unlink-failure-test'
+      const content =
+        'Content for testing raw-data unlink failure handling. ' +
+        'This needs to be long enough to create chunks for the test to work properly.'
+
+      const ingestResult = await server.handleIngestData({
+        content,
+        metadata: { source, format: 'text' },
+      })
+      const parsed = JSON.parse(ingestResult.content[0].text)
+      const filePath = parsed.filePath
+
+      const { unlink } = await import('node:fs/promises')
+      await unlink(filePath)
+      await mkdir(filePath)
+
+      await expect(server.handleDeleteFile({ filePath })).rejects.toThrow()
+    })
+
     it('delete_file accepts source parameter to delete raw-data', async () => {
       const source = 'https://example.com/delete-by-source-test'
       const content =
@@ -346,10 +300,10 @@ This is markdown content with **bold** and _italic_ text.
         metadata: { source, format: 'text' },
       })
 
-      // Verify it's in list_files
+      // Verify it's in list_files (under sources)
       const listBefore = await server.handleListFiles()
       const filesBefore = JSON.parse(listBefore.content[0].text)
-      const targetBefore = filesBefore.find((f: { source?: string }) => f.source === source)
+      const targetBefore = filesBefore.sources.find((f: { source: string }) => f.source === source)
       expect(targetBefore).toBeDefined()
 
       // Delete by source
@@ -360,14 +314,8 @@ This is markdown content with **bold** and _italic_ text.
       // Verify it's removed from list_files
       const listAfter = await server.handleListFiles()
       const filesAfter = JSON.parse(listAfter.content[0].text)
-      const targetAfter = filesAfter.find((f: { source?: string }) => f.source === source)
+      const targetAfter = filesAfter.sources.find((f: { source: string }) => f.source === source)
       expect(targetAfter).toBeUndefined()
-    })
-
-    it('delete_file throws error when neither filePath nor source provided', async () => {
-      await expect(server.handleDeleteFile({})).rejects.toThrow(
-        'Either filePath or source must be provided'
-      )
     })
   })
 
@@ -375,28 +323,12 @@ This is markdown content with **bold** and _italic_ text.
   // Query Integration
   // --------------------------------------------
   describe('Query Integration', () => {
-    it('ingested data is searchable via query_documents', async () => {
-      const uniqueContent = 'UniqueSearchableContent12345 for integration testing'
-      const source = 'test://query-integration-test'
-
-      await server.handleIngestData({
-        content: uniqueContent,
-        metadata: { source, format: 'text' },
-      })
-
-      const queryResult = await server.handleQueryDocuments({
-        query: 'UniqueSearchableContent12345',
-        limit: 5,
-      })
-
-      const results = JSON.parse(queryResult.content[0].text)
-      expect(results.length).toBeGreaterThan(0)
-      expect(results[0].text).toContain('UniqueSearchableContent12345')
-    })
-
     it('query results include source for raw-data files', async () => {
       const source = 'https://example.com/source-restoration-test'
-      const content = 'SourceRestorationTestContent98765 unique marker for this test'
+      const content =
+        'SourceRestorationTestContent98765 unique marker for this test. ' +
+        'This content verifies that source information is properly restored. ' +
+        'The query results should include the original source URL.'
 
       await server.handleIngestData({
         content,

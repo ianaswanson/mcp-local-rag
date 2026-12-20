@@ -3,7 +3,7 @@
 // Purpose: Verify sentence boundary detection using Intl.Segmenter
 
 import { describe, expect, it } from 'vitest'
-import { splitIntoSentences } from '../sentence-splitter.js'
+import { splitIntoSentences, splitIntoSentenceUnits } from '../sentence-splitter.js'
 
 describe('splitIntoSentences', () => {
   // --------------------------------------------
@@ -117,6 +117,13 @@ This is after the code block.`
       expect(sentences[0]).toBe('Use `console.log()` for debugging.')
       expect(sentences[1]).toBe('It prints output.')
     })
+
+    it('preserves replacement-pattern characters in fenced code', () => {
+      const code = 'const replacement = "$& $` $1";'
+      const sentences = splitIntoSentences(`Before.\n\n\`\`\`js\n${code}\n\`\`\`\n\nAfter.`)
+
+      expect(sentences.join('\n')).toContain(code)
+    })
   })
 
   // --------------------------------------------
@@ -192,4 +199,175 @@ This is after the code block.`
       expect(sentences[1]).toBe('This is the content.')
     })
   })
+})
+
+describe('splitIntoSentenceUnits', () => {
+  it('keeps a multi-sentence atomic range indivisible and ordered', () => {
+    const row = 'Field: 42\nDescription: First sentence. Second sentence.'
+    const text = `Before.\n\n${row}\n\nAfter.`
+    const start = 'Before.\n\n'.length
+
+    expect(splitIntoSentenceUnits(text, [{ start, end: start + row.length }])).toEqual([
+      { text: 'Before.', atomic: false, sourceStart: 0, sourceEnd: 7 },
+      { text: row, atomic: true, sourceStart: start, sourceEnd: start + row.length },
+      {
+        text: 'After.',
+        atomic: false,
+        sourceStart: start + row.length + 2,
+        sourceEnd: text.length,
+      },
+    ])
+  })
+
+  it('preserves repeated atomic text as separate positional units', () => {
+    const row = 'Code: 42'
+    const text = `${row}\n\n${row}`
+    const secondStart = row.length + 2
+
+    expect(
+      splitIntoSentenceUnits(text, [
+        { start: 0, end: row.length },
+        { start: secondStart, end: secondStart + row.length },
+      ])
+    ).toEqual([
+      { text: row, atomic: true, sourceStart: 0, sourceEnd: row.length },
+      {
+        text: row,
+        atomic: true,
+        sourceStart: secondStart,
+        sourceEnd: secondStart + row.length,
+      },
+    ])
+  })
+
+  it('uses JavaScript UTF-16 offsets for ranges', () => {
+    const prefix = '😀 prefix.\n\n'
+    const row = '項目: 値。説明: 続き。'
+    const text = `${prefix}${row}`
+
+    expect(
+      splitIntoSentenceUnits(text, [{ start: prefix.length, end: prefix.length + row.length }])
+    ).toEqual([
+      { text: '😀 prefix.', atomic: false, sourceStart: 0, sourceEnd: '😀 prefix.'.length },
+      {
+        text: row,
+        atomic: true,
+        sourceStart: prefix.length,
+        sourceEnd: prefix.length + row.length,
+      },
+    ])
+  })
+
+  it('preserves exact UTF-16 envelopes through repeated inline code, trimming, and whitespace', () => {
+    const sentence = 'Repeat `x. y` now.'
+    const text = `  ${sentence}  \n\n${sentence} 😀  `
+    const units = splitIntoSentenceUnits(text)
+
+    expect(units).toEqual([
+      {
+        text: sentence,
+        atomic: false,
+        sourceStart: 2,
+        sourceEnd: 2 + sentence.length,
+      },
+      {
+        text: sentence,
+        atomic: false,
+        sourceStart: text.lastIndexOf(sentence),
+        sourceEnd: text.lastIndexOf(sentence) + sentence.length,
+      },
+      {
+        text: '😀',
+        atomic: false,
+        sourceStart: text.indexOf('😀'),
+        sourceEnd: text.indexOf('😀') + '😀'.length,
+      },
+    ])
+    for (const unit of units) {
+      expect(text.slice(unit.sourceStart, unit.sourceEnd)).toBe(unit.text)
+    }
+  })
+
+  it('maps a restored fenced-code sentence to the original range instead of placeholder length', () => {
+    const fenced = '```ts\nconst value = "same. same."\n```'
+    const text = `  Before code.\n${fenced}\nAfter code.  `
+    const units = splitIntoSentenceUnits(text)
+    const codeUnit = units.find((unit) => unit.text.includes('const value'))
+
+    expect(codeUnit).toBeDefined()
+    expect(codeUnit && text.slice(codeUnit.sourceStart, codeUnit.sourceEnd)).toBe(codeUnit?.text)
+    expect(codeUnit?.sourceStart).toBe(text.indexOf(fenced))
+    expect(codeUnit?.sourceEnd).toBe(text.indexOf(fenced) + fenced.length)
+  })
+
+  it('advances atomic offsets past surrounding whitespace so the unit text is its source slice', () => {
+    const row = 'Field: 42\nDetail: 7'
+    const text = `Before.\n\n  ${row}  \n\nAfter.`
+    const rangeStart = text.indexOf(`  ${row}`)
+    const rangeEnd = rangeStart + `  ${row}  `.length
+    const units = splitIntoSentenceUnits(text, [{ start: rangeStart, end: rangeEnd }])
+
+    expect(units.find((unit) => unit.atomic)).toEqual({
+      text: row,
+      atomic: true,
+      sourceStart: rangeStart + 2,
+      sourceEnd: rangeStart + 2 + row.length,
+    })
+    for (const unit of units) {
+      expect(text.slice(unit.sourceStart, unit.sourceEnd)).toBe(unit.text)
+    }
+  })
+
+  it('keeps the source-slice invariant for atomic units holding inline code and fenced blocks', () => {
+    const fenced = '```ts\nconst value = "same. same."\n```'
+    const row = `Use \`x. y\` here.\n${fenced}`
+    const text = `Intro.\n\n \n${row} \n\n\nOutro.`
+    const rangeStart = text.indexOf(` \n${row}`)
+    const rangeEnd = rangeStart + ` \n${row} \n`.length
+    const units = splitIntoSentenceUnits(text, [{ start: rangeStart, end: rangeEnd }])
+
+    expect(units.find((unit) => unit.atomic)).toEqual({
+      text: row,
+      atomic: true,
+      sourceStart: text.indexOf(row),
+      sourceEnd: text.indexOf(row) + row.length,
+    })
+    for (const unit of units) {
+      expect(text.slice(unit.sourceStart, unit.sourceEnd)).toBe(unit.text)
+    }
+  })
+
+  it.each([
+    ['empty', [{ start: 1, end: 1 }]],
+    ['negative', [{ start: -1, end: 2 }]],
+    ['non-integer', [{ start: 0.5, end: 2 }]],
+    ['out of bounds', [{ start: 0, end: 99 }]],
+    [
+      'overlapping',
+      [
+        { start: 0, end: 3 },
+        { start: 2, end: 4 },
+      ],
+    ],
+    [
+      'unsorted',
+      [
+        { start: 3, end: 4 },
+        { start: 0, end: 2 },
+      ],
+    ],
+  ])('rejects %s atomic ranges before splitting', (_label, ranges) => {
+    expect(() => splitIntoSentenceUnits('valid text', ranges)).toThrow(/atomic range/i)
+  })
+})
+
+it('preserves code and source offsets across many placeholders', () => {
+  const lines = Array.from({ length: 64 }, (_, i) => `Use \`symbol_${i}\` with \`$&\` and \`$$\`.`)
+  lines.splice(32, 0, '```js\nconst value = "$`";\n```')
+  const source = lines.join('\n')
+  const units = splitIntoSentenceUnits(source)
+  expect(units.map((unit) => unit.text)).toEqual(lines)
+  for (const unit of units) {
+    expect(source.slice(unit.sourceStart, unit.sourceEnd)).toBe(unit.text)
+  }
 })

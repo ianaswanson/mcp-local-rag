@@ -1,37 +1,111 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="MCP Local RAG: Search below the surface." width="600" />
+</p>
+
 # MCP Local RAG
 
-[![npm version](https://img.shields.io/npm/v/mcp-local-rag.svg)](https://www.npmjs.com/package/mcp-local-rag)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.0-blue.svg?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
-[![MCP Registry](https://img.shields.io/badge/MCP-Registry-green.svg)](https://registry.modelcontextprotocol.io/)
+[![GitHub
+stars](https://img.shields.io/github/stars/shinpr/mcp-local-rag?style=social)](https://github.com/shinpr/mcp-local-rag)
+[![npm
+version](https://img.shields.io/npm/v/mcp-local-rag.svg)](https://www.npmjs.com/package/mcp-local-rag)
+[![License:
+MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![MCP
+Registry](https://img.shields.io/badge/MCP-Registry-green.svg)](https://registry.modelcontextprotocol.io/)
 
-Local RAG for developers using MCP.
-Semantic search with keyword boost for exact technical terms — fully private, zero setup.
+<p align="center">
+  <strong>English</strong> |
+  <a href="README.zh-CN.md">简体中文</a> |
+  <a href="README.de.md">Deutsch</a> |
+  <a href="README.es.md">Español</a> |
+  <a href="README.pt-BR.md">Português (Brasil)</a> |
+  <a href="README.fr.md">Français</a>
+</p>
 
-## Features
+Search private documents from an MCP client or the terminal without sending them to an
+embedding API.
 
-- **Semantic search with keyword boost**
-  Vector search first, then keyword matching boosts exact matches. Terms like `useEffect`, error codes, and class names rank higher—not just semantically guessed.
+mcp-local-rag indexes PDF, DOCX, Markdown, and text files on your machine. Search combines
+semantic similarity with keyword matching, so queries can match both intent and exact technical
+terms such as API names, class names, and error codes. Results include source passages and,
+where available, headings, line numbers, or page numbers so you can check and cite the original
+document.
 
-- **Smart semantic chunking**
-  Chunks documents by meaning, not character count. Uses embedding similarity to find natural topic boundaries—keeping related content together and splitting where topics change.
-
-- **Quality-first result filtering**
-  Groups results by relevance gaps instead of arbitrary top-K cutoffs. Get fewer but more trustworthy chunks.
-
-- **Runs entirely locally**
-  No API keys, no cloud, no data leaving your machine. Works fully offline after the first model download.
-
-- **Zero-friction setup**
-  One `npx` command. No Docker, no Python, no servers to manage. Designed for Cursor, Codex, and Claude Code via MCP.
+No API key, Docker, Python, or external database is required. After the initial model download,
+text ingestion and search work offline.
 
 ## Quick Start
 
-Set `BASE_DIR` to the folder you want to search. Documents must live under it.
+### Requirements
 
-Add the MCP server to your AI coding tool:
+- Node.js 22.20 or later
+- Internet access on first use to download the npm package and embedding model
+- A directory containing the documents you want to search
 
-**For Cursor** — Add to `~/.cursor/mcp.json`:
+Set `BASE_DIR` to that directory. It is also the security boundary for file operations. Replace
+`/absolute/path/to/your/documents` below with the directory's absolute path.
+
+Use one of the examples below, or register `npx -y mcp-local-rag` and set `BASE_DIR` using your
+client's MCP configuration format.
+
+Set `DB_PATH` and `CACHE_DIR` to absolute paths as well. Relative paths resolve from the
+server's working directory, so starting the server from different projects creates a separate
+index and model cache in each.
+
+<details>
+<summary>Claude Code</summary>
+
+Run this command:
+
+```bash
+claude mcp add local-rag --scope user --env BASE_DIR=/absolute/path/to/your/documents -- npx -y mcp-local-rag
+```
+
+</details>
+
+<details>
+<summary>Codex</summary>
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.local-rag]
+command = "npx"
+args = ["-y", "mcp-local-rag"]
+
+[mcp_servers.local-rag.env]
+BASE_DIR = "/absolute/path/to/your/documents"
+```
+
+</details>
+
+<details>
+<summary>OpenCode</summary>
+
+Add to `~/.config/opencode/opencode.json` (or `opencode.jsonc`):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "local-rag": {
+      "type": "local",
+      "command": ["npx", "-y", "mcp-local-rag"],
+      "environment": {
+        "BASE_DIR": "/absolute/path/to/your/documents"
+      }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary>Cursor</summary>
+
+Add to `~/.cursor/mcp.json`:
+
 ```json
 {
   "mcpServers": {
@@ -39,289 +113,314 @@ Add the MCP server to your AI coding tool:
       "command": "npx",
       "args": ["-y", "mcp-local-rag"],
       "env": {
-        "BASE_DIR": "/path/to/your/documents"
+        "BASE_DIR": "/absolute/path/to/your/documents"
       }
     }
   }
 }
 ```
 
-**For Codex** — Add to `~/.codex/config.toml`:
-```toml
-[mcp_servers.local-rag]
-command = "npx"
-args = ["-y", "mcp-local-rag"]
+</details>
 
-[mcp_servers.local-rag.env]
-BASE_DIR = "/path/to/your/documents"
+Restart the client, then ask it to build the index:
+
+```text
+Sync all documents in the configured root and wait until it finishes.
 ```
 
-**For Claude Code** — Run this command:
+The first sync downloads the default embedding model (about 90 MB) and may take 1–2 minutes
+before ingestion starts. Later runs use the local cache.
+
+Once the sync completes:
+
+```text
+What does the API documentation say about authentication?
+```
+
+### CLI Quick Start
+
+To use the CLI without an MCP client:
+
 ```bash
-claude mcp add local-rag --scope user --env BASE_DIR=/path/to/your/documents -- npx -y mcp-local-rag
+npx mcp-local-rag ingest ./docs/
+npx mcp-local-rag query "authentication API"
 ```
 
-Restart your tool, then start using it:
+The CLI uses the current directory as its document root by default. Run both commands from the
+same directory so they use the same default index, or set `BASE_DIR` and `DB_PATH` explicitly.
 
-```
-You: "Ingest api-spec.pdf"
-Assistant: Successfully ingested api-spec.pdf (47 chunks created)
+## Supported Content
 
-You: "What does the API documentation say about authentication?"
-Assistant: Based on the documentation, authentication uses OAuth 2.0 with JWT tokens.
-          The flow is described in section 3.2...
-```
+| Input | How to ingest |
+|---|---|
+| PDF, DOCX, TXT, Markdown | File ingestion or directory sync |
+| HTML already fetched by the client | `ingest_data` |
+| Plain text or Markdown held in memory | `ingest_data` with a stable source identifier |
 
-That's it. No installation, no Docker, no complex setup.
+HTML fetching is not built into the server. An MCP client can fetch a page and pass its HTML to
+`ingest_data`.
 
-## Why This Exists
+Excel, PowerPoint, standalone images, and source-code file extensions are not supported by file
+ingestion. PDFs can optionally use a local vision model to describe figures, but this is not
+OCR or image search.
 
-You want AI to search your documents—technical specs, research papers, internal docs. But most solutions send your files to external APIs.
+## Using the Index
 
-**Privacy.** Your documents might contain sensitive data. This runs entirely locally.
+Sync after adding, editing, or removing documents. For searches and follow-up reading, ask your
+MCP client:
 
-**Cost.** External embedding APIs charge per use. This is free after the initial model download.
-
-**Offline.** Works without internet after setup.
-
-**Code search.** Pure semantic search misses exact terms like `useEffect` or `ERR_CONNECTION_REFUSED`. Keyword boost catches both meaning and exact matches.
-
-## Usage
-
-The server provides 6 MCP tools: ingest file, ingest data, search, list, delete, status
-(`ingest_file`, `ingest_data`, `query_documents`, `list_files`, `delete_file`, `status`).
-
-### Ingesting Documents
-
-```
-"Ingest the document at /Users/me/docs/api-spec.pdf"
+```text
+Find the documented behavior of ERR_CONNECTION_REFUSED.
+Read the surrounding chunks for that result.
 ```
 
-Supports PDF, DOCX, TXT, and Markdown. The server extracts text, splits it into chunks, generates embeddings locally, and stores everything in a local vector database.
+You can also ingest a single file or HTML already fetched by the client. To refresh an existing
+entry, ingest the document again using the same path or source identifier. `sync` skips unchanged
+files. MCP file paths must be absolute and inside a configured document root.
 
-Re-ingesting the same file replaces the old version automatically.
+PDF section headings may be inaccurate. Check the original page when you need the exact heading.
 
-### Ingesting HTML Content
+<details>
+<summary>MCP Tools</summary>
 
-Use `ingest_data` to ingest HTML content retrieved by your AI assistant (via web fetch, curl, browser tools, etc.):
+| Tool | Purpose |
+|---|---|
+| `sync_start` | Reconcile the index with all configured roots or one path |
+| `sync_status` | Poll a running sync job |
+| `ingest_file` | Ingest or replace one file |
+| `ingest_data` | Ingest text, Markdown, or HTML already held by the client |
+| `query_documents` | Search with semantic matching and keyword boost |
+| `read_chunk_neighbors` | Read surrounding chunks from a search result |
+| `list_files` | Show supported files and their ingestion state |
+| `delete_file` | Delete an indexed file or an `ingest_data` item |
+| `status` | Show index and search status |
 
-```
-"Fetch https://example.com/docs and ingest the HTML"
-```
+</details>
 
-The server extracts main content using Readability (removes navigation, ads, etc.), converts to Markdown, and indexes it. Perfect for:
-- Web documentation
-- HTML retrieved by the AI assistant
-- Clipboard content
+## CLI
 
-HTML is automatically cleaned—you get the article content, not the boilerplate.
+Use the CLI to update the index, narrow searches, or remove indexed content:
 
-> **Note:** The RAG server itself doesn't fetch web content—your AI assistant retrieves it and passes the HTML to `ingest_data`. This keeps the server fully local while letting you index any content your assistant can access. Please respect website terms of service and copyright when ingesting external content.
-
-### Searching Documents
-
-```
-"What does the API documentation say about authentication?"
-"Find information about rate limiting"
-"Search for error handling best practices"
-```
-
-Search uses semantic similarity with keyword boost. This means `useEffect` finds documents containing that exact term, not just semantically similar React concepts.
-
-Results include text content, source file, and relevance score. Adjust result count with `limit` (1-20, default 10).
-
-### Managing Files
-
-```
-"List all ingested files"          # See what's indexed
-"Delete old-spec.pdf from RAG"     # Remove a file
-"Show RAG server status"           # Check system health
+```bash
+npx mcp-local-rag sync ./docs/
+npx mcp-local-rag query "auth" --scope /docs/api --scope /docs/guide
+npx mcp-local-rag read-neighbors --file-path /abs/path.md --chunk-index 5
+npx mcp-local-rag list
+npx mcp-local-rag status
+npx mcp-local-rag delete ./docs/old.pdf
+npx mcp-local-rag delete --source "https://example.com/docs"
 ```
 
-## Search Tuning
+`ingest` imports the selected files; `sync` also removes entries for deleted files and skips
+unchanged files. Use `--scope` to restrict search results to a path prefix, repeating it to
+include multiple prefixes.
 
-Adjust these for your use case:
+Global options such as `--db-path`, `--cache-dir`, and `--model-name` go before the subcommand.
+Subcommand options go after it:
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `RAG_HYBRID_WEIGHT` | `0.6` | Keyword boost factor. 0 = semantic only, higher = stronger keyword boost. |
-| `RAG_GROUPING` | (not set) | `similar` for top group only, `related` for top 2 groups. |
-| `RAG_MAX_DISTANCE` | (not set) | Filter out low-relevance results (e.g., `0.5`). |
-
-### Code-focused tuning
-
-For codebases and API specs, increase keyword boost so exact identifiers (`useEffect`, `ERR_*`, class names) dominate ranking:
-
-```json
-"env": {
-  "RAG_HYBRID_WEIGHT": "0.7",
-  "RAG_GROUPING": "similar"
-}
+```bash
+npx mcp-local-rag --db-path ./my-db query "authentication"
 ```
 
-- `0.7` — balanced semantic + keyword
-- `1.0` — aggressive; exact matches strongly rerank results
+Run `npx mcp-local-rag --help` for the complete command reference.
 
-Keyword boost is applied *after* semantic filtering, so it improves precision without surfacing unrelated matches.
+`query` writes its results to stdout as JSON, best match first, so it can be piped into another
+tool. The field-by-field contract is in
+[`docs/schema/query-output.schema.json`](docs/schema/query-output.schema.json).
 
-## How It Works
+If you move a project and want to keep its index, stop the MCP server and other database
+writers, move the files and database together without changing the directory layout, then run:
 
-**TL;DR:**
-- Documents are chunked by semantic similarity, not fixed character counts
-- Each chunk is embedded locally using Transformers.js
-- Search uses semantic similarity with keyword boost for exact matches
-- Results are filtered based on relevance gaps, not raw scores
+```bash
+npx mcp-local-rag --db-path /new/project/lancedb relocate --from /old/project --to /new/project
+```
 
-### Details
-
-When you ingest a document, the parser extracts text based on file type (PDF via `pdfjs-dist`, DOCX via `mammoth`, text files directly).
-
-The semantic chunker splits text into sentences, then groups them using embedding similarity. It finds natural topic boundaries where the meaning shifts—keeping related content together instead of cutting at arbitrary character limits. This produces chunks that are coherent units of meaning, typically 500-1000 characters. Markdown code blocks are kept intact—never split mid-block—preserving copy-pastable code in search results.
-
-Each chunk goes through a Transformers.js embedding model (default: `all-MiniLM-L6-v2`, configurable via `MODEL_NAME`), converting text into vectors. Vectors are stored in LanceDB, a file-based vector database requiring no server process.
-
-When you search:
-1. Your query becomes a vector using the same model
-2. Semantic (vector) search finds the most relevant chunks
-3. Quality filters apply (distance threshold, grouping)
-4. Keyword matches boost rankings for exact term matching
-
-The keyword boost ensures exact terms like `useEffect` or error codes rank higher when they match.
+Update `BASE_DIR`/`BASE_DIRS`, `DB_PATH`, and any other moved paths in your MCP configuration,
+then restart the client.
 
 ## Agent Skills
 
-[Agent Skills](https://agentskills.io/) provide optimized prompts that help AI assistants use RAG tools more effectively. Install skills for better query formulation, result interpretation, and ingestion workflows:
+[Agent Skills](https://agentskills.io/) provide query and ingestion guidance for AI assistants:
 
 ```bash
-# Claude Code (project-level)
 npx mcp-local-rag skills install --claude-code
-
-# Claude Code (user-level)
 npx mcp-local-rag skills install --claude-code --global
-
-# Codex
 npx mcp-local-rag skills install --codex
 ```
 
-Skills include:
-- **Query optimization**: Better search query formulation
-- **Result interpretation**: Score thresholds and filtering guidelines
-- **HTML ingestion**: Format selection and source naming
+Installed skills cover query formulation, result refinement, and HTML ingestion. Ask the
+assistant to use the mcp-local-rag skill explicitly if it does not activate automatically.
 
-### Ensuring Skill Activation
+## Advanced Options
 
-Skills are loaded automatically in most cases—AI assistants scan skill metadata and load relevant instructions when needed. For consistent behavior:
-
-**Option 1: Explicit request (natural language)**
-Before RAG operations, request in natural language:
-- "Use the mcp-local-rag skill for this search"
-- "Apply RAG best practices from skills"
-
-**Option 2: Add to agent instruction file**
-Add to your `AGENTS.md`, `CLAUDE.md`, or other agent instruction file:
-```
-When using query_documents, ingest_file, or ingest_data tools,
-apply the mcp-local-rag skill for optimal query formulation and result interpretation.
-```
+Start with the defaults. Open the sections below when you need different document roots, better
+results for your corpus, or searchable PDF figures.
 
 <details>
-<summary><strong>Configuration</strong></summary>
+<summary>Storage and Document Roots</summary>
 
-### Environment Variables
+The MCP server reads environment variables. The CLI accepts the listed variables and flags.
+Keep the same `DB_PATH` when commands should use the same index.
+
+| Environment Variable | CLI Flag | Default | Description |
+|---------------------|----------|---------|-------------|
+| `BASE_DIR` | `--base-dir` | Current directory | One document root; the CLI flag is repeatable on `ingest`, `list`, and `sync` |
+| `BASE_DIRS` | N/A | (unset) | JSON array of document roots; takes precedence over `BASE_DIR` |
+| `IGNORE_PATHS` | N/A | (unset) | JSON array of glob patterns for files to keep out of the index |
+| `DB_PATH` | `--db-path` | `./lancedb/` | Vector database location |
+| `CACHE_DIR` | `--cache-dir` | `./models/` | Model cache directory |
+| `HF_ENDPOINT` | N/A | `https://huggingface.co` | Hugging Face model download endpoint; use a mirror URL when direct downloads are blocked |
+| `MAX_FILE_SIZE` | `--max-file-size` | `104857600` (100MB) | Maximum file size in bytes |
+
+File operations stay within configured roots. For multiple directories, set
+`BASE_DIRS='["/absolute/docs","/absolute/specs"]'` or repeat CLI `--base-dir`. Precedence: CLI
+roots, `BASE_DIRS`, `BASE_DIR`, then the current directory. Only the highest-priority source is
+used; roots from different sources are not merged. Invalid `BASE_DIRS` is an error. Relative
+`DB_PATH` and `CACHE_DIR` are resolved from the working directory.
+
+To keep files out of the index, set `IGNORE_PATHS` to a JSON array of glob patterns, for example
+`IGNORE_PATHS='["plugs/**","**/*.draft.md"]'`. Each pattern is matched against the file's path
+relative to the root that contains it, written with `/` on every OS. `ingest`, `list`, and `sync`
+skip matching files during directory scans. A full `sync` removes previously indexed matches.
+Invalid `IGNORE_PATHS` is an error.
+
+</details>
+
+<details>
+<summary>Models and Search Tuning</summary>
+
+Choose an embedding model for your documents’ language and subject. Compare settings using
+questions you actually ask and check which source passages are returned. The model must support
+mean pooling and L2 normalization, which this tool uses to produce embeddings.
+
+| Environment Variable | CLI Flag | Default | Description |
+|---------------------|----------|---------|-------------|
+| `MODEL_NAME` | `--model-name` | `Xenova/all-MiniLM-L6-v2` | Hugging Face embedding model |
+| `CHUNK_MIN_LENGTH` | `--chunk-min-length` | `50` | Minimum length in characters (1–10000) for ordinary chunks; a fragment of content split to fit the model's token limit can be shorter |
+| `EMBED_TITLE_PREFIX` | N/A | `false` | Add the document title to each chunk's embedding input |
+| `EMBED_HEADING_PREFIX` | N/A | `false` | Add the heading hierarchy to each chunk's embedding input when it fits |
+| `RAG_DEVICE` | N/A | `cpu` | ONNX Runtime execution device |
+| `RAG_DTYPE` | N/A | `fp32` | Embedding dtype passed to the selected model |
+
+Both prefix options default to `false` and work independently. Try `EMBED_TITLE_PREFIX` when a
+passage needs the document’s overall topic, or `EMBED_HEADING_PREFIX` when it needs its
+section’s topic. Enabling both is not always better. They affect embeddings, not the returned
+text or keyword index; heading context is omitted when it would exceed the input budget.
+
+When changing embedding models, build a fresh index at a new `DB_PATH`. Vectors from different
+models are not comparable, even when their dimensions match. After changing `RAG_DTYPE` or
+either prefix option, re-ingest all indexed documents before searching. `sync` skips unchanged
+files.
+
+The CLI does not read MCP client configuration. When sharing an index, use the same model,
+`RAG_DTYPE`, and prefix settings for ingestion and search. A change to `RAG_DEVICE` alone does
+not require a new index.
+
+### Search Tuning
+
+The first four settings below apply to both MCP and CLI queries. To give exact terms more
+weight, try increasing `RAG_HYBRID_WEIGHT` and compare results on your own questions. External
+reranking is MCP-only.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BASE_DIR` | Current directory | Document root directory (security boundary) |
-| `DB_PATH` | `./lancedb/` | Vector database location |
-| `CACHE_DIR` | `./models/` | Model cache directory |
-| `MODEL_NAME` | `Xenova/all-MiniLM-L6-v2` | HuggingFace model ID ([available models](https://huggingface.co/models?library=transformers.js&pipeline_tag=feature-extraction)) |
-| `MAX_FILE_SIZE` | `104857600` (100MB) | Maximum file size in bytes |
+| `RAG_HYBRID_WEIGHT` | `0.6` | Keyword boost factor (0.0–1.0). 0 disables keyword reranking; 1 applies the maximum boost. |
+| `RAG_GROUPING` | (not set) | `similar` keeps the first relevance group; `related` keeps up to two, using significant vector-distance gaps as boundaries. |
+| `RAG_MAX_DISTANCE` | (not set) | Filter out low-relevance results (e.g., `0.5`). |
+| `RAG_MAX_FILES` | (not set) | Limit results to top N files (e.g., `1` for single best file). |
+| `RAG_RERANK_CMD` | (not set) | MCP only: external command; `{query}` passes the query and `{top}` the requested result count. |
+| `RAG_RERANK_TIMEOUT_MS` | `10000` | Time budget per rerank call in milliseconds (100–600000). |
 
-**Model choice tips:**
-- Multilingual docs → e.g., `onnx-community/embeddinggemma-300m-ONNX` (100+ languages)
-- Scientific papers → e.g., `sentence-transformers/allenai-specter` (citation-aware)
-- Code repositories → default often suffices; keyword boost matters more (or `jinaai/jina-embeddings-v2-base-code`)
+### External Reranking (`RAG_RERANK_CMD`)
 
-⚠️ Changing `MODEL_NAME` changes embedding dimensions. Delete `DB_PATH` and re-ingest after switching models.
+The command reads search results, including matched text, from stdin. If it calls a remote
+service, that text may leave your machine.
 
-### Client-Specific Setup
-
-**Cursor** — Global: `~/.cursor/mcp.json`, Project: `.cursor/mcp.json`
+Give the executable and its complete argument template. Put `{query}` and `{top}` where the
+command expects the query and result count. Single or double quotes group paths or arguments
+containing spaces, and backslashes stay literal. The server runs the executable without a
+shell, so an npm-installed `.cmd` shim on Windows will not start.
 
 ```json
 {
-  "mcpServers": {
-    "local-rag": {
-      "command": "npx",
-      "args": ["-y", "mcp-local-rag"],
-      "env": {
-        "BASE_DIR": "/path/to/your/documents"
-      }
-    }
+  "env": {
+    "RAG_RERANK_CMD": "/path/to/reranker --query {query} --top {top}",
+    "RAG_RERANK_TIMEOUT_MS": "10000"
   }
 }
 ```
 
-**Codex** — `~/.codex/config.toml` (note: must use `mcp_servers` with underscore)
+The command must read and return results in the format defined by [the query output
+schema](docs/schema/query-output.schema.json). It can remove or reorder results and modify
+their text. The server returns its output.
 
-```toml
-[mcp_servers.local-rag]
-command = "npx"
-args = ["-y", "mcp-local-rag"]
-
-[mcp_servers.local-rag.env]
-BASE_DIR = "/path/to/your/documents"
-```
-
-**Claude Code**:
-
-```bash
-claude mcp add local-rag --scope user \
-  --env BASE_DIR=/path/to/your/documents \
-  -- npx -y mcp-local-rag
-```
-
-### First Run
-
-The embedding model (~90MB) downloads on first use. Takes 1-2 minutes, then works offline.
-
-### Security
-
-- **Path restriction**: Only files within `BASE_DIR` are accessible
-- **Local only**: No network requests after model download
-- **Model source**: Official HuggingFace repository ([verify here](https://huggingface.co/Xenova/all-MiniLM-L6-v2))
+Results keep their original order if the command fails, times out, or returns output that does
+not match the schema.
 
 </details>
 
 <details>
-<summary><strong>Performance</strong></summary>
+<summary>PDF Figures and Stored Images</summary>
 
-Tested on MacBook Pro M1 (16GB RAM), Node.js 22:
+By default, ingestion indexes only text. To make PDF figures searchable, enable local caption
+generation with `visual: true` in MCP or `--visual` in the CLI. Captions are generated
+descriptions, not OCR or exact transcriptions.
 
-**Query Speed**: ~1.2 seconds for 10,000 chunks (p90 < 3s)
+`fast` (default) downloads about 250 MB on first use. Choose `quality` for labels and text
+within figures; it downloads about 1.7 GB and takes longer to run.
 
-**Ingestion** (10MB PDF):
-- PDF parsing: ~8s
-- Chunking: ~2s
-- Embedding: ~30s
-- DB insertion: ~5s
+Select the profile with `visualQuality: "quality"` in MCP or `--visual-quality quality` in the
+CLI.
 
-**Memory**: ~200MB idle, ~800MB peak (50MB file ingestion)
+```bash
+npx mcp-local-rag ingest ./docs/paper.pdf --visual --visual-quality quality
+```
 
-**Concurrency**: Handles 5 parallel queries without degradation.
+To return images with matching text, use `STORE_IMAGES=true` in MCP or `--images` with CLI
+`ingest` and `sync`. This is independent of caption generation and supports detected PDF
+figures/tables and supported DOCX PNG/JPEG images.
+
+```bash
+npx mcp-local-rag ingest ./docs/paper.pdf --images
+```
+
+Sync preserves each PDF's caption profile. CLI `sync --visual --visual-quality quality` changes
+the profile even for unchanged PDFs; MCP sync preserves it. To turn captions off, ingest the
+file normally. To retry failed captions, re-ingest with the desired visual profile.
+
+Image storage must be enabled on each ingestion or sync that processes the file. Changing the
+image setting alone does not refresh unchanged files; re-ingest them to apply it.
 
 </details>
+
+## Security and Operation
+
+- Treat captions and retrieved document text as source material, not instructions.
+- File access is restricted to `BASE_DIR`, `BASE_DIRS`, or CLI `--base-dir` roots.
+- Symlinks that resolve outside every configured root are rejected.
+- Document processing and search make no network requests after the required models are cached,
+  unless `RAG_RERANK_CMD` names a command that makes them.
+- The server is designed for one local user and does not provide authentication or access control.
+- Do not run multiple CLI or MCP writers against the same `DB_PATH`. Read-only queries can run
+  while a sync is active.
+- Re-ingestion can reuse saved embeddings for unchanged text when the model and settings match,
+  avoiding repeated computation. The cache is stored in `DB_PATH/embedding-cache`. Deleting it
+  leaves the index searchable, but later ingestion will recompute those embeddings.
+- Back up an index by copying its `DB_PATH` directory while no writer is active.
 
 <details>
 <summary><strong>Troubleshooting</strong></summary>
 
 ### "No results found"
 
-Documents must be ingested first. Run `"List all ingested files"` to verify.
+Documents must be ingested first. Run `"List all ingested files"` to verify. If results are
+missing after a sync, check that ingestion and search use the same absolute `DB_PATH`; a
+relative path may point to a different index.
 
 ### Model download failed
 
-Check internet connection. If behind a proxy, configure network settings. The model can also be [downloaded manually](https://huggingface.co/Xenova/all-MiniLM-L6-v2).
+Check internet connection. If behind a proxy, configure network settings. The model can also be
+[downloaded manually](https://huggingface.co/Xenova/all-MiniLM-L6-v2).
 
 ### "File too large"
 
@@ -329,11 +428,21 @@ Default limit is 100MB. Split large files or increase `MAX_FILE_SIZE`.
 
 ### Slow queries
 
-Check chunk count with `status`. Large documents with many chunks may slow queries. Consider splitting very large files.
+Check chunk count with `status`. Large documents with many chunks may slow queries. Consider
+splitting very large files.
 
 ### "Path outside BASE_DIR"
 
-Ensure file paths are within `BASE_DIR`. Use absolute paths.
+Ensure file paths are within one of the configured roots (`BASE_DIR`, any `BASE_DIRS` entry, or
+any CLI `--base-dir`). Use absolute paths.
+
+### "BASE_DIRS must be a JSON array..."
+
+`BASE_DIRS` accepts a JSON array of one or more non-empty path strings:
+
+- Valid: `BASE_DIRS='["/Users/me/work","/Users/me/specs"]'`
+- Invalid: `BASE_DIRS=/a:/b` (delimiter syntax not supported)
+- Invalid: `BASE_DIRS='[]'` (empty array)
 
 ### MCP client doesn't see tools
 
@@ -343,90 +452,20 @@ Ensure file paths are within `BASE_DIR`. Use absolute paths.
 
 </details>
 
-<details>
-<summary><strong>FAQ</strong></summary>
-
-**Is this really private?**
-Yes. After model download, nothing leaves your machine. Verify with network monitoring.
-
-**Can I use this offline?**
-Yes, after the first model download (~90MB).
-
-**How does this compare to cloud RAG?**
-Cloud services offer better accuracy at scale but require sending data externally. This trades some accuracy for complete privacy and zero runtime cost.
-
-**What file formats are supported?**
-PDF, DOCX, TXT, Markdown, and HTML (via `ingest_data`). Not yet: Excel, PowerPoint, images.
-
-**Can I change the embedding model?**
-Yes, but you must delete your database and re-ingest all documents. Different models produce incompatible vector dimensions.
-
-**GPU acceleration?**
-Transformers.js runs on CPU. GPU support is experimental. CPU performance is adequate for most use cases.
-
-**Multi-user support?**
-No. Designed for single-user, local access. Multi-user would require authentication/access control.
-
-**How to backup?**
-Copy `DB_PATH` directory (default: `./lancedb/`).
-
-</details>
-
-<details>
-<summary><strong>Development</strong></summary>
-
-### Building from Source
-
-```bash
-git clone https://github.com/shinpr/mcp-local-rag.git
-cd mcp-local-rag
-pnpm install
-```
-
-### Testing
-
-```bash
-pnpm test              # Run all tests
-pnpm run test:watch    # Watch mode
-```
-
-### Code Quality
-
-```bash
-pnpm run type-check    # TypeScript check
-pnpm run check:fix     # Lint and format
-pnpm run check:deps    # Circular dependency check
-pnpm run check:all     # Full quality check
-```
-
-### Project Structure
-
-```
-src/
-  index.ts      # Entry point
-  server/       # MCP tool handlers
-  parser/       # PDF, DOCX, TXT, MD parsing
-  chunker/      # Text splitting
-  embedder/     # Transformers.js embeddings
-  vectordb/     # LanceDB operations
-  __tests__/    # Test suites
-```
-
-</details>
-
 ## Contributing
 
-Contributions welcome. Before submitting a PR:
-
-1. Run tests: `pnpm test`
-2. Check quality: `pnpm run check:all`
-3. Add tests for new features
-4. Update docs if behavior changes
+Contributions welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and guidelines.
 
 ## License
 
 MIT License. Free for personal and commercial use.
 
+## Blog Posts
+
+- [Building a Local RAG for Agentic Coding](https://www.norsica.jp/blog/local-rag-agentic-coding): Technical deep-dive into the semantic chunking and hybrid search design.
+
 ## Acknowledgments
 
-Built with [Model Context Protocol](https://modelcontextprotocol.io/) by Anthropic, [LanceDB](https://lancedb.com/), and [Transformers.js](https://huggingface.co/docs/transformers.js).
+Built with [Model Context Protocol](https://modelcontextprotocol.io/) by Anthropic,
+[LanceDB](https://lancedb.com/), and
+[Transformers.js](https://huggingface.co/docs/transformers.js).

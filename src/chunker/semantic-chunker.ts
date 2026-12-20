@@ -1,8 +1,13 @@
 // Semantic Chunker implementation using Max-Min algorithm
 // Based on: "Max–Min semantic chunking of documents for RAG application" (Springer, 2025)
 
-import type { TextChunk } from './index.js'
-import { splitIntoSentences } from './sentence-splitter.js'
+import type { AtomicTextRange, TextChunk } from './index.js'
+import { type SentenceUnit, splitIntoSentenceUnits } from './sentence-splitter.js'
+import {
+  type ContainmentBudget,
+  splitUnitsIntoFittingRuns,
+  splitUnitToFit,
+} from './token-containment.js'
 
 // ============================================
 // Type Definitions
@@ -24,10 +29,24 @@ export interface SemanticChunkerConfig {
 }
 
 /**
- * Embedder interface for generating embeddings
+ * Embedder interface for generating embeddings.
+ *
+ * `getTokenLimit` and `countTokens` are optional; without them the chunker
+ * skips token containment.
  */
 export interface EmbedderInterface {
-  embedBatch(texts: string[]): Promise<number[][]>
+  /** `'document'` embeds behind the model's document prompt; omitted, its default prompt. */
+  embedBatch(texts: string[], role?: 'document'): Promise<number[][]>
+  /** Resolved token cap, or `null` when no limit could be resolved. */
+  getTokenLimit?(): Promise<number | null>
+  /** True, unclamped token lengths of each text, prompt included. */
+  countTokens?(texts: string[], role?: 'document'): Promise<number[]>
+  /** The model's document prompt, or `''`. */
+  getDocumentPrompt?(): Promise<string>
+  /** Whether ingestion embeds chunks behind their document title. */
+  readonly titlePrefix?: boolean
+  /** Whether ingestion adds section paths to the final embedding input. */
+  readonly headingPrefix?: boolean
 }
 
 // ============================================
@@ -47,30 +66,29 @@ const WINDOW_SIZE = 5
  * Set to 3x the paper's median chunk size for reasonable margin.
  */
 const MAX_SENTENCES = 15
+// Soft target measured on the retrieval fixtures. Token containment still runs last.
+const INDEX_CONTEXT_LENGTH = 250
 
 /**
- * Check if a chunk is garbage (should be filtered out)
- *
- * Criteria (language-agnostic):
- * 1. Empty after trimming
- * 2. Contains alphanumeric -> valid content (keep)
- * 3. Only decoration characters (----, ====, etc.) -> garbage
- * 4. Single character repeated >80% of text -> garbage
- *
- * Note: Applied after minChunkLength filter
- *
- * @param text - Chunk text to check
- * @returns true if chunk is garbage and should be removed
+ * Garbage chunks, language-agnostically: empty after trimming, only decoration
+ * characters (`----`, `====`), or one character repeated over 80% of the text.
+ * Anything alphanumeric is kept. Applied after the minChunkLength filter.
  */
 export function isGarbageChunk(text: string): boolean {
   const trimmed = text.trim()
-  if (trimmed.length === 0) return true
+  if (trimmed.length === 0) {
+    return true
+  }
 
   // If contains any alphanumeric, consider valid content
-  if (/[a-zA-Z0-9]/.test(trimmed)) return false
+  if (/[a-zA-Z0-9]/.test(trimmed)) {
+    return false
+  }
 
   // Decoration line patterns only (----, ====, ****, etc.)
-  if (/^[\-=_.*#|~`@!%^&*()\[\]{}\\/<>:+\s]+$/.test(trimmed)) return true
+  if (/^[-=_.*#|~`@!%^&*()[\]{}\\/<>:+\s]+$/.test(trimmed)) {
+    return true
+  }
 
   // Excessive repetition of single character (>80%)
   const charCounts = new Map<string, number>()
@@ -78,7 +96,9 @@ export function isGarbageChunk(text: string): boolean {
     charCounts.set(char, (charCounts.get(char) ?? 0) + 1)
   }
   const maxCount = Math.max(...charCounts.values())
-  if (maxCount / trimmed.length > 0.8) return true
+  if (maxCount / trimmed.length > 0.8) {
+    return true
+  }
 
   return false
 }
@@ -87,11 +107,185 @@ export function isGarbageChunk(text: string): boolean {
 // Default Configuration
 // ============================================
 
-export const DEFAULT_SEMANTIC_CHUNKER_CONFIG: SemanticChunkerConfig = {
+/** Default minimum chunk length in characters */
+export const DEFAULT_MIN_CHUNK_LENGTH = 50
+
+// ============================================
+// Token Containment (stages A and C)
+// ============================================
+
+/** Joins a group's units into the chunk text, which is also what containment measures. */
+function joinUnits(units: readonly SentenceUnit[]): string {
+  return units.map((unit) => unit.text).join(' ')
+}
+
+/**
+ * The embedder's token budget, or `null` when the optional members are absent
+ * or no limit could be resolved. Containment is then skipped entirely.
+ *
+ * Every measurement is taken with `textPrefix` prepended and the document
+ * prompt applied, since the caller embeds each chunk behind both.
+ */
+export async function resolveContainmentBudget(
+  embedder: EmbedderInterface,
+  textPrefix: string
+): Promise<ContainmentBudget | null> {
+  const { getTokenLimit, countTokens } = embedder
+  if (!getTokenLimit || !countTokens) {
+    return null
+  }
+  const cap = await getTokenLimit.call(embedder)
+  if (cap === null) {
+    return null
+  }
+  return {
+    cap,
+    countTokens: (texts) =>
+      countTokens.call(
+        embedder,
+        texts.map((text) => textPrefix + text),
+        'document'
+      ),
+  }
+}
+
+/** One measurement pass over `texts`, rejecting a counter that drops inputs. */
+async function measureAll(texts: string[], budget: ContainmentBudget): Promise<number[]> {
+  const measured = await budget.countTokens(texts)
+  if (measured.length !== texts.length) {
+    throw new Error(
+      `Token counter returned ${measured.length} measurements for ${texts.length} texts`
+    )
+  }
+  return measured
+}
+
+/**
+ * Reduce sentence units to pieces within the cap, before embedding.
+ *
+ * Admission is judged here, on the whole unit, and recorded on its pieces: a
+ * fragment can be noise by itself — a run of one character reads as pure
+ * repetition — so judging pieces would drop text the parent was admitted with.
+ */
+async function containUnits(
+  units: SentenceUnit[],
+  budget: ContainmentBudget
+): Promise<SentenceUnit[]> {
+  const measured = await measureAll(
+    units.map((unit) => unit.text),
+    budget
+  )
+  const contained: SentenceUnit[] = []
+  for (const [index, unit] of units.entries()) {
+    const unitTokens = measured[index] ?? 0
+    if (unitTokens <= budget.cap) {
+      contained.push(unit)
+      continue
+    }
+    const admitted = !isGarbageChunk(unit.text)
+    const pieces = await splitUnitToFit(unit, budget)
+    contained.push(
+      ...pieces.map((piece) => (admitted ? { ...piece, containmentSplit: true } : piece))
+    )
+  }
+  return contained
+}
+
+/**
+ * Reduce admitted groups to runs of whole units within the cap. A group that
+ * fits is returned untouched, so content inside the window keeps its boundaries.
+ */
+async function containGroups(
+  groups: SentenceUnit[][],
+  budget: ContainmentBudget
+): Promise<SentenceUnit[][]> {
+  const measured = await measureAll(groups.map(joinUnits), budget)
+  const contained: SentenceUnit[][] = []
+  for (const [index, group] of groups.entries()) {
+    if ((measured[index] ?? 0) <= budget.cap) {
+      contained.push(group)
+      continue
+    }
+    contained.push(...(await splitUnitsIntoFittingRuns(group, { ...budget, joinUnits })))
+  }
+  return contained
+}
+
+interface IndexContext {
+  textPrefix: string
+  headings: readonly { offset: number }[]
+}
+
+function canPack(group: SentenceUnit[]): boolean {
+  return (
+    !group.some((unit) => unit.atomic || unit.containmentSplit) && !isGarbageChunk(joinUnits(group))
+  )
+}
+
+/** Enrich short retrieval passages after Max-Min, without changing PDF title extraction. */
+function mergeShortGroups(
+  groups: SentenceUnit[][],
+  text: string,
+  headings: IndexContext['headings']
+): SentenceUnit[][] {
+  const packed: SentenceUnit[][] = []
+  let heading = 0
+  for (const group of groups) {
+    const previous = packed.at(-1)
+    const end = previous?.at(-1)?.sourceEnd
+    const start = group[0]?.sourceStart
+    if (!previous || end === undefined || start === undefined) {
+      packed.push(group)
+      continue
+    }
+    while ((headings[heading]?.offset ?? Infinity) < end) {
+      heading++
+    }
+    const paragraph = /\n\s*\n/.test(text.slice(end, start))
+    if (
+      (headings[heading]?.offset ?? Infinity) > start &&
+      previous.length + group.length <= MAX_SENTENCES &&
+      !paragraph &&
+      joinUnits(previous).length < INDEX_CONTEXT_LENGTH &&
+      canPack(previous) &&
+      canPack(group)
+    ) {
+      previous.push(...group)
+    } else {
+      packed.push(group)
+    }
+  }
+  return packed
+}
+
+/**
+ * Build the stored chunks. Offsets come from the first and last unit, never from
+ * an index into the joined text: the join uses a single space while the source
+ * may hold newlines or repeated whitespace.
+ */
+function convertPiecesToChunks(pieces: SentenceUnit[][]): TextChunk[] {
+  const chunks: TextChunk[] = []
+  for (const piece of pieces) {
+    const firstUnit = piece[0]
+    const lastUnit = piece[piece.length - 1]
+    if (!firstUnit || !lastUnit) {
+      continue
+    }
+    chunks.push({
+      text: joinUnits(piece),
+      index: chunks.length,
+      sourceStart: firstUnit.sourceStart,
+      sourceEnd: lastUnit.sourceEnd,
+    })
+  }
+  return chunks
+}
+
+const DEFAULT_SEMANTIC_CHUNKER_CONFIG: SemanticChunkerConfig = {
   hardThreshold: 0.6,
   initConst: 1.5,
   c: 0.9,
-  minChunkLength: 50,
+  minChunkLength: DEFAULT_MIN_CHUNK_LENGTH,
 }
 
 // ============================================
@@ -99,16 +293,9 @@ export const DEFAULT_SEMANTIC_CHUNKER_CONFIG: SemanticChunkerConfig = {
 // ============================================
 
 /**
- * Semantic chunker using Max-Min algorithm
- *
- * The algorithm groups consecutive sentences based on semantic similarity:
- * 1. Split text into sentences
- * 2. Generate embeddings for all sentences
- * 3. For each sentence, decide whether to add to current chunk or start new chunk
- * 4. Decision is based on comparing max similarity with new sentence vs min similarity within chunk
- *
- * Key insight: A sentence belongs to a chunk if its maximum similarity to any chunk member
- * is greater than the minimum similarity between existing chunk members (with threshold adjustment)
+ * Semantic chunker using the Max-Min algorithm: a sentence joins the current
+ * chunk when its maximum similarity to any member exceeds the minimum
+ * similarity between existing members, adjusted by the threshold.
  */
 export class SemanticChunker {
   private readonly config: SemanticChunkerConfig
@@ -118,110 +305,128 @@ export class SemanticChunker {
   }
 
   /**
-   * Split text into semantically coherent chunks
-   *
-   * @param text - The text to chunk
-   * @param embedder - Embedder to generate sentence embeddings
-   * @returns Array of text chunks
+   * Split text into semantically coherent chunks. `textPrefix` is the text the
+   * caller will prepend to each chunk before embedding; it is not added to the
+   * returned chunks, but token containment budgets for it.
    */
-  async chunkText(text: string, embedder: EmbedderInterface): Promise<TextChunk[]> {
+  async chunkText(
+    text: string,
+    embedder: EmbedderInterface,
+    atomicRanges: readonly AtomicTextRange[] = [],
+    indexContext?: IndexContext
+  ): Promise<TextChunk[]> {
     // Handle empty input
     if (!text || text.trim().length === 0) {
+      // Supplied ranges are programmer contracts and must fail fast even when
+      // ordinary empty text would otherwise return before sentence splitting.
+      if (atomicRanges.length > 0) {
+        splitIntoSentenceUnits(text, atomicRanges)
+      }
       return []
     }
 
     // Split into sentences
-    const sentences = splitIntoSentences(text)
-    if (sentences.length === 0) {
+    const sentenceUnits = splitIntoSentenceUnits(text, atomicRanges)
+    if (sentenceUnits.length === 0) {
       return []
     }
 
+    const budget = await resolveContainmentBudget(embedder, indexContext?.textPrefix ?? '')
+    const units = budget ? await containUnits(sentenceUnits, budget) : sentenceUnits
+
     // Generate embeddings for all sentences
-    const embeddings = await embedder.embedBatch(sentences)
+    const embeddings = await embedder.embedBatch(units.map((unit) => unit.text))
 
     // Apply Max-Min algorithm to group sentences into chunks
-    const sentenceGroups = this.groupSentences(sentences, embeddings)
+    const sentenceGroups = this.groupSentences(units, embeddings)
 
-    // Convert groups to TextChunks
-    const chunks: TextChunk[] = []
-    let chunkIndex = 0
+    const groups = indexContext
+      ? mergeShortGroups(sentenceGroups, text, indexContext.headings)
+      : sentenceGroups
+    const admitted = groups.filter((group) => this.admitsGroup(group))
+    const pieces = budget ? await containGroups(admitted, budget) : admitted
 
-    for (const group of sentenceGroups) {
-      const chunkText = group.join(' ')
+    return convertPiecesToChunks(pieces)
+  }
 
-      // Filter out chunks that are too short or garbage
-      if (chunkText.length >= this.config.minChunkLength && !isGarbageChunk(chunkText)) {
-        chunks.push({
-          text: chunkText,
-          index: chunkIndex,
-        })
-        chunkIndex++
-      }
+  /**
+   * Whether a sentence group becomes stored chunks. A group holding a
+   * containment piece is already admitted, judged before the split, so neither
+   * filter re-runs on a fragment of it. Otherwise garbage is rejected and the
+   * minimum length is waived for an atomic unit, which must stay whole.
+   */
+  private admitsGroup(group: SentenceUnit[]): boolean {
+    if (group.some((unit) => unit.containmentSplit)) {
+      return true
     }
-
-    return chunks
+    const groupText = joinUnits(group)
+    if (isGarbageChunk(groupText)) {
+      return false
+    }
+    return group.some((unit) => unit.atomic) || groupText.length >= this.config.minChunkLength
   }
 
   /**
    * Group sentences into chunks using Max-Min algorithm
    */
-  private groupSentences(sentences: string[], embeddings: number[][]): string[][] {
-    if (sentences.length === 0) return []
-    if (sentences.length === 1) return [[sentences[0] ?? '']]
+  /**
+   * Whether a sentence continues the group being built: `initConst`-scaled
+   * similarity while the group holds one sentence, Max-Min beyond that, and
+   * never past `MAX_SENTENCES`.
+   */
+  private continuesGroup(embedding: number[], groupEmbeddings: number[][]): boolean {
+    if (groupEmbeddings.length === 1) {
+      const firstEmbedding = groupEmbeddings[0]
+      if (!firstEmbedding) {
+        return false
+      }
+      const similarity = this.cosineSimilarity(firstEmbedding, embedding)
+      return this.config.initConst * similarity > this.config.hardThreshold
+    }
+    if (groupEmbeddings.length >= MAX_SENTENCES) {
+      return false
+    }
+    return this.shouldAddToChunk(embedding, groupEmbeddings)
+  }
 
-    const groups: string[][] = []
-    let currentGroup: string[] = []
+  private groupSentences(sentences: SentenceUnit[], embeddings: number[][]): SentenceUnit[][] {
+    if (sentences.length === 0) {
+      return []
+    }
+    if (sentences.length === 1) {
+      const sentence = sentences[0]
+      return sentence ? [[sentence]] : []
+    }
+
+    const groups: SentenceUnit[][] = []
+    let currentGroup: SentenceUnit[] = []
     let currentGroupEmbeddings: number[][] = []
 
     for (let i = 0; i < sentences.length; i++) {
       const sentence = sentences[i]
       const embedding = embeddings[i]
 
-      if (!sentence || !embedding) continue
+      if (!sentence || !embedding) {
+        continue
+      }
 
       if (currentGroup.length === 0) {
         // Start new group with first sentence
         currentGroup.push(sentence)
         currentGroupEmbeddings.push(embedding)
-      } else if (currentGroup.length === 1) {
-        // Special case for second sentence (init phase)
-        const firstEmbedding = currentGroupEmbeddings[0]
-        if (!firstEmbedding) continue
-
-        const similarity = this.cosineSimilarity(firstEmbedding, embedding)
-
-        if (this.config.initConst * similarity > this.config.hardThreshold) {
-          // Add to current group
-          currentGroup.push(sentence)
-          currentGroupEmbeddings.push(embedding)
-        } else {
-          // Start new group
-          groups.push([...currentGroup])
-          currentGroup = [sentence]
-          currentGroupEmbeddings = [embedding]
-        }
-      } else {
-        // Force split if chunk reaches MAX_SENTENCES (safety limit for performance)
-        if (currentGroup.length >= MAX_SENTENCES) {
-          groups.push([...currentGroup])
-          currentGroup = [sentence]
-          currentGroupEmbeddings = [embedding]
-          continue
-        }
-
-        // Normal case: check if sentence should join current group
-        const shouldAdd = this.shouldAddToChunk(embedding, currentGroupEmbeddings)
-
-        if (shouldAdd) {
-          currentGroup.push(sentence)
-          currentGroupEmbeddings.push(embedding)
-        } else {
-          // Start new group
-          groups.push([...currentGroup])
-          currentGroup = [sentence]
-          currentGroupEmbeddings = [embedding]
-        }
+        continue
       }
+
+      if (this.continuesGroup(embedding, currentGroupEmbeddings)) {
+        currentGroup.push(sentence)
+        currentGroupEmbeddings.push(embedding)
+        continue
+      }
+
+      // Start new group
+      groups.push([...currentGroup])
+      currentGroup = [sentence]
+      currentGroupEmbeddings = [embedding]
     }
 
     // Don't forget the last group
@@ -250,13 +455,14 @@ export class SemanticChunker {
   }
 
   /**
-   * Get minimum pairwise similarity within a chunk.
-   * Only compares the last WINDOW_SIZE sentences for O(1) complexity.
-   * This approximation is valid because recent sentences are most relevant
-   * for determining chunk coherence (per Max-Min paper's experimental setup).
+   * Minimum pairwise similarity within a chunk, over the last WINDOW_SIZE
+   * sentences only. The approximation follows the Max-Min paper: recent
+   * sentences are what determine coherence.
    */
   private getMinSimilarity(embeddings: number[][]): number {
-    if (embeddings.length < 2) return 1.0
+    if (embeddings.length < 2) {
+      return 1.0
+    }
 
     // Only compare the last WINDOW_SIZE embeddings to reduce O(k²) to O(1)
     const startIdx = Math.max(0, embeddings.length - WINDOW_SIZE)
@@ -267,7 +473,9 @@ export class SemanticChunker {
       for (let j = i + 1; j < windowEmbeddings.length; j++) {
         const embI = windowEmbeddings[i]
         const embJ = windowEmbeddings[j]
-        if (!embI || !embJ) continue
+        if (!embI || !embJ) {
+          continue
+        }
 
         const sim = this.cosineSimilarity(embI, embJ)
         if (sim < minSim) {
@@ -331,7 +539,9 @@ export class SemanticChunker {
     }
 
     const denominator = Math.sqrt(norm1) * Math.sqrt(norm2)
-    if (denominator === 0) return 0
+    if (denominator === 0) {
+      return 0
+    }
 
     return dotProduct / denominator
   }
